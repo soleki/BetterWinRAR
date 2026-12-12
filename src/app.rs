@@ -311,6 +311,7 @@ pub struct BetterWinRarApp {
     drag_out_rx: Option<mpsc::Receiver<Result<Vec<PathBuf>, String>>>,
     drag_out_last_ptr: Option<egui::Pos2>,
     drag_hwnd: usize,
+    app_icon: Option<egui::TextureHandle>,
     tree_rows: Vec<TreeRow>,
     collapsed_paths: HashSet<String>,
     all_dir_paths: Vec<String>,
@@ -401,6 +402,25 @@ impl BetterWinRarApp {
             "Skip" => OverwriteChoice::Skip,
             _ => OverwriteChoice::Ask,
         };
+        let app_icon = {
+            use std::io::Cursor as IoCursor;
+            image::ImageReader::new(IoCursor::new(
+                include_bytes!("../assets/betterwinrar.ico").as_slice(),
+            ))
+            .with_guessed_format()
+            .ok()
+            .and_then(|r| r.decode().ok())
+            .map(|img| {
+                let img = img.thumbnail(64, 64);
+                let size = [img.width() as usize, img.height() as usize];
+                let rgba = img.to_rgba8();
+                cc.egui_ctx.load_texture(
+                    "app-icon",
+                    egui::ColorImage::from_rgba_unmultiplied(size, &rgba),
+                    egui::TextureOptions::default(),
+                )
+            })
+        };
         let mut app = Self {
             archive_path: None,
             entries: Vec::new(),
@@ -478,6 +498,7 @@ impl BetterWinRarApp {
             drag_out_rx: None,
             drag_out_last_ptr: None,
             drag_hwnd: 0,
+            app_icon,
             tree_rows: Vec::new(),
             collapsed_paths: HashSet::new(),
             all_dir_paths: Vec::new(),
@@ -487,7 +508,7 @@ impl BetterWinRarApp {
             update_release: None,
             update_rx: None,
             update_manual: false,
-            status: "Drop an archive onto the window, or click Open. No trial nag. Ever.".into(),
+            status: "Drop an archive onto the window, or click Open.".into(),
             show_create: false,
             create_add_mode: false,
             create_inputs: Vec::new(),
@@ -5257,6 +5278,7 @@ impl eframe::App for BetterWinRarApp {
         self.show_comment_dialog(ctx);
         self.show_about_dialog(ctx);
         self.show_preview_overlay(ctx);
+        self.window_resize_handles(ctx);
         self.show_drag_chip(ctx);
 
         let hovering_previewable = self
@@ -5275,6 +5297,133 @@ impl eframe::App for BetterWinRarApp {
 }
 
 impl BetterWinRarApp {
+    /// Custom window caption buttons (minimize / maximize / close) plus the
+    /// BetterWinRAR wordmark, at the top-right of the frameless title bar.
+    fn caption_buttons(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // close (rightmost, Windows-style, red on hover)
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(46.0, 32.0), egui::Sense::click());
+            {
+                let painter = ui.painter();
+                if resp.hovered() {
+                    painter.rect_filled(rect, egui::Rounding::same(0.0), Color32::from_rgb(232, 17, 35));
+                }
+                let col = if resp.hovered() {
+                    Color32::WHITE
+                } else {
+                    ui.visuals().text_color()
+                };
+                let c = rect.center();
+                let st = egui::Stroke::new(1.6_f32, col);
+                painter.line_segment([egui::pos2(c.x - 6.0, c.y - 6.0), egui::pos2(c.x + 6.0, c.y + 6.0)], st);
+                painter.line_segment([egui::pos2(c.x - 6.0, c.y + 6.0), egui::pos2(c.x + 6.0, c.y - 6.0)], st);
+            }
+            if resp.clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            resp.clone().on_hover_text("Close");
+            // maximize / restore
+            let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(46.0, 32.0), egui::Sense::click());
+            {
+                let painter = ui.painter();
+                if resp.hovered() {
+                    painter.rect_filled(rect, egui::Rounding::same(0.0), ui.visuals().widgets.hovered.bg_fill);
+                }
+                let st = egui::Stroke::new(1.6_f32, ui.visuals().text_color());
+                let c = rect.center();
+                if maximized {
+                    painter.rect_stroke(
+                        egui::Rect::from_min_size(egui::pos2(c.x - 7.0, c.y - 3.0), egui::vec2(11.0, 11.0)),
+                        egui::Rounding::same(1.0),
+                        st,
+                    );
+                    painter.rect_stroke(
+                        egui::Rect::from_min_size(egui::pos2(c.x - 4.0, c.y - 6.0), egui::vec2(11.0, 11.0)),
+                        egui::Rounding::same(1.0),
+                        st,
+                    );
+                } else {
+                    painter.rect_stroke(
+                        egui::Rect::from_min_size(egui::pos2(c.x - 6.0, c.y - 6.0), egui::vec2(12.0, 12.0)),
+                        egui::Rounding::same(1.0),
+                        st,
+                    );
+                }
+            }
+            if resp.clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+            }
+            resp.clone()
+                .on_hover_text(if maximized { "Restore" } else { "Maximize" });
+            // minimize
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(46.0, 32.0), egui::Sense::click());
+            {
+                let painter = ui.painter();
+                if resp.hovered() {
+                    painter.rect_filled(rect, egui::Rounding::same(0.0), ui.visuals().widgets.hovered.bg_fill);
+                }
+                let c = rect.center();
+                painter.line_segment(
+                    [egui::pos2(c.x - 6.0, c.y), egui::pos2(c.x + 6.0, c.y)],
+                    egui::Stroke::new(1.6_f32, ui.visuals().text_color()),
+                );
+            }
+            if resp.clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+            resp.clone().on_hover_text("Minimize");
+            // wordmark (left of the caption buttons)
+            ui.label(
+                RichText::new("BetterWinRAR")
+                    .strong()
+                    .color(ui.visuals().selection.bg_fill),
+            );
+        });
+    }
+
+    /// Invisible resize strips on the window edges (frameless window).
+    fn window_resize_handles(&self, ctx: &egui::Context) {
+        if self.video_fullscreen {
+            return;
+        }
+        let screen = ctx.screen_rect();
+        let t = 6.0f32;
+        let c = 14.0f32;
+        use egui::viewport::ResizeDirection as RD;
+        let strips: [(egui::Rect, RD, egui::CursorIcon); 8] = [
+            (egui::Rect::from_min_max(egui::pos2(screen.left(), screen.top()), egui::pos2(screen.right(), screen.top() + t)), RD::North, egui::CursorIcon::ResizeVertical),
+            (egui::Rect::from_min_max(egui::pos2(screen.left(), screen.bottom() - t), egui::pos2(screen.right(), screen.bottom())), RD::South, egui::CursorIcon::ResizeVertical),
+            (egui::Rect::from_min_max(egui::pos2(screen.left(), screen.top()), egui::pos2(screen.left() + t, screen.bottom())), RD::West, egui::CursorIcon::ResizeHorizontal),
+            (egui::Rect::from_min_max(egui::pos2(screen.right() - t, screen.top()), egui::pos2(screen.right(), screen.bottom())), RD::East, egui::CursorIcon::ResizeHorizontal),
+            (egui::Rect::from_min_max(screen.min, egui::pos2(screen.left() + c, screen.top() + c)), RD::NorthWest, egui::CursorIcon::ResizeNwSe),
+            (egui::Rect::from_min_max(egui::pos2(screen.right() - c, screen.top()), egui::pos2(screen.right(), screen.top() + c)), RD::NorthEast, egui::CursorIcon::ResizeNeSw),
+            (egui::Rect::from_min_max(egui::pos2(screen.left(), screen.bottom() - c), egui::pos2(screen.left() + c, screen.bottom())), RD::SouthWest, egui::CursorIcon::ResizeNeSw),
+            (egui::Rect::from_min_max(egui::pos2(screen.right() - c, screen.bottom() - c), screen.max), RD::SouthEast, egui::CursorIcon::ResizeNwSe),
+        ];
+        egui::Area::new(egui::Id::new("window_resize_handles"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                for (i, (rect, dir, cursor)) in strips.iter().enumerate() {
+                    let resp = ui.interact(
+                        *rect,
+                        egui::Id::new(("win_resize", i)),
+                        egui::Sense::click_and_drag(),
+                    );
+                    if resp.hovered() {
+                        ctx.set_cursor_icon(*cursor);
+                    }
+                    if resp.drag_started() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(*dir));
+                    }
+                }
+            });
+    }
+
     fn show_top_bar(&mut self, ctx: &egui::Context) {
         let has_archive = self.archive_path.is_some();
         let is_zip = self
@@ -5298,12 +5447,24 @@ impl BetterWinRarApp {
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             // ---- menu bar (WinRAR layout) ----
             ui.horizontal(|ui| {
-                // little yellow folder glyph before the menus (WinRAR-ish)
-                let (icon_rect, _) = ui.allocate_exact_size(
-                    egui::vec2(22.0, 20.0),
-                    egui::Sense::hover(),
-                );
-                {
+                // app icon (top-left of the custom title bar; folder glyph fallback)
+                if let Some(tex) = &self.app_icon {
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(24.0, 24.0),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().image(
+                        tex.id(),
+                        rect,
+                        egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    resp.on_hover_text("BetterWinRAR");
+                } else {
+                    let (icon_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(22.0, 20.0),
+                        egui::Sense::hover(),
+                    );
                     let painter = ui.painter();
                     let folder_c = Color32::from_rgb(240, 190, 60);
                     painter.rect_filled(
@@ -5325,6 +5486,7 @@ impl BetterWinRarApp {
                         egui::Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(120, 90, 20, 190)),
                     );
                 }
+                ui.add_space(4.0);
                 ui.menu_button(RichText::new("File").strong(), |ui| {
                     if menu_item(ui, true, Some(ToolbarIcon::View), "Open archive...", "Ctrl+O") {
                         ui.close_menu();
@@ -5530,9 +5692,30 @@ impl BetterWinRarApp {
                         self.show_about = true;
                     }
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new("BetterWinRAR").strong().color(Color32::from_rgb(120, 170, 255)));
-                });
+                // drag region: middle of the custom title bar (drag to move,
+                // double-click to maximize/restore)
+                let drag_w = (ui.available_width() - 330.0).max(60.0);
+                let (drag_rect, drag_resp) = ui.allocate_exact_size(
+                    egui::vec2(drag_w, 32.0),
+                    egui::Sense::click_and_drag(),
+                );
+                if drag_resp.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if drag_resp.double_clicked() {
+                    let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed));
+                }
+                {
+                    let painter = ui.painter();
+                    let c = drag_rect.center();
+                    let col = ui.visuals().weak_text_color();
+                    for i in -1i32..=1 {
+                        painter.circle_filled(egui::pos2(c.x + i as f32 * 14.0, c.y), 2.0, col);
+                    }
+                }
+                // wordmark + window caption buttons (top-right)
+                self.caption_buttons(ui, ctx);
             });
 
             ui.separator();
@@ -8670,7 +8853,7 @@ impl BetterWinRarApp {
             .default_width(520.0)
             .show(ctx, |ui| {
                 ui.heading(format!("BetterWinRAR {}", env!("CARGO_PKG_VERSION")));
-                ui.label("A faster, free, no-nag WinRAR alternative. Single portable .exe, pure-Rust ARM (archives) engine — ZIP, 7z, TAR and friends need no installation and no runtime.");
+                ui.label("A faster WinRAR alternative. Single portable .exe, pure-Rust archive engine — ZIP, 7z, TAR and friends need no installation and no runtime.");
                 ui.separator();
                 for line in [
                     "Shortcuts: Ctrl+O open · Ctrl+E extract to... · Ctrl+A select all shown · F5 refresh · Esc cancel job",

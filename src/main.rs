@@ -87,7 +87,7 @@ fn attach_parent_console() {}
 
 fn print_help() {
     println!(
-        "BetterWinRAR {} — free, no-nag archive manager\n\
+        "BetterWinRAR {} — archive manager\n\
 \n\
 USAGE\n\
   betterwinrar                     Open the GUI\n\
@@ -115,7 +115,8 @@ fn launch_gui(initial: Option<PathBuf>) {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([900.0, 560.0])
-            .with_title("BetterWinRAR"),
+            .with_title("BetterWinRAR")
+            .with_decorations(false),
         ..Default::default()
     };
     let result = eframe::run_native(
