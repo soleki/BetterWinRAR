@@ -1,6 +1,6 @@
 [package]
 name = "betterwinrar"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 description = "BetterWinRAR - fast, free, no-nag archive manager (extract/create ZIP, 7z, TAR, RAR and more)"
 license = "MIT"

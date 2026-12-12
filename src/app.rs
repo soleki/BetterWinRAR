@@ -306,6 +306,7 @@ pub struct BetterWinRarApp {
     drag_out_press_entry: Option<usize>,
     drag_out_started: bool,
     drag_out_ready: bool,
+    drag_out_pending_drop: bool,
     drag_out_ole_started: bool,
     drag_out_paths: Vec<PathBuf>,
     drag_out_rx: Option<mpsc::Receiver<Result<Vec<PathBuf>, String>>>,
@@ -493,6 +494,7 @@ impl BetterWinRarApp {
             drag_out_press_entry: None,
             drag_out_started: false,
             drag_out_ready: false,
+            drag_out_pending_drop: false,
             drag_out_ole_started: false,
             drag_out_paths: Vec::new(),
             drag_out_rx: None,
@@ -1729,6 +1731,8 @@ impl BetterWinRarApp {
         }
         self.drag_out_started = true;
         self.drag_out_ready = false;
+        self.drag_out_pending_drop = false;
+        ole_log(&format!("drag_out extraction start: {} file(s)", names_vec.len()));
         self.drag_out_paths.clear();
         let (tx, rx) = mpsc::channel();
         self.drag_out_rx = Some(rx);
@@ -1769,11 +1773,44 @@ impl BetterWinRarApp {
     fn end_drag_out_session(&mut self) {
         self.drag_out_started = false;
         self.drag_out_ole_started = false;
+        self.drag_out_pending_drop = false;
         self.drag_out_press_pos = None;
         self.drag_out_press_entry = None;
         self.drag_out_rx = None;
         self.drag_out_ready = false;
         self.drag_out_paths.clear();
+    }
+
+    fn finish_drag_out_ole(&mut self) {
+        self.drag_out_ole_started = true;
+        self.drag_out_pending_drop = false;
+        let n = self.drag_out_paths.len();
+        ole_log(&format!(
+            "poll_drag_out starting OLE drag: {n} file(s), hwnd=0x{:X}",
+            self.drag_hwnd
+        ));
+        let result = run_ole_drag(self.drag_out_paths.clone());
+        ole_log(&format!("poll_drag_out OLE result: {result:?}"));
+        match result {
+            Ok(true) => {
+                self.status = format!("Dropped {n} file(s) into Explorer.");
+            }
+            Ok(false) => {
+                // WM_DROPFILES is ignored by modern Explorer (tested on
+                // Win11), so the clipboard paste copy is the fallback.
+                self.status = match set_clipboard_files(&self.drag_out_paths) {
+                    Ok(()) => format!("Drag cancelled. Copied {n} file(s) - paste in Explorer (Ctrl+V)."),
+                    Err(e) => format!("Drag cancelled; clipboard copy also failed: {e}"),
+                };
+            }
+            Err(e) => {
+                self.status = match set_clipboard_files(&self.drag_out_paths) {
+                    Ok(()) => format!("{e} Copied {n} file(s) to the clipboard instead - paste in Explorer (Ctrl+V)."),
+                    Err(ce) => format!("{e}; clipboard copy also failed: {ce}"),
+                };
+            }
+        }
+        self.end_drag_out_session();
     }
 
     fn poll_drag_out(&mut self, ctx: &egui::Context) {
@@ -1784,43 +1821,17 @@ impl BetterWinRarApp {
         if self.drag_out_started
             && self.drag_out_ready
             && !self.drag_out_ole_started
+            && !self.drag_out_pending_drop
             && ctx.input(|i| i.pointer.primary_down())
         {
-            self.drag_out_ole_started = true;
-            let n = self.drag_out_paths.len();
-            ole_log(&format!(
-                "poll_drag_out starting OLE drag: {n} file(s), hwnd=0x{:X}",
-                self.drag_hwnd
-            ));
-            let result = run_ole_drag(self.drag_out_paths.clone());
-            ole_log(&format!("poll_drag_out OLE result: {result:?}"));
-            match result {
-                Ok(true) => {
-                    self.status = format!("Dropped {n} file(s) into Explorer.");
-                }
-                Ok(false) => {
-                    // WM_DROPFILES is ignored by modern Explorer (tested on
-                    // Win11), so the clipboard paste copy is the fallback.
-                    self.status = match set_clipboard_files(&self.drag_out_paths) {
-                        Ok(()) => format!("Drag cancelled. Copied {n} file(s) - paste in Explorer (Ctrl+V)."),
-                        Err(e) => format!("Drag cancelled; clipboard copy also failed: {e}"),
-                    };
-                }
-                Err(e) => {
-                    self.status = match set_clipboard_files(&self.drag_out_paths) {
-                        Ok(()) => format!("{e} Copied {n} file(s) to the clipboard instead - paste in Explorer (Ctrl+V)."),
-                        Err(ce) => format!("{e}; clipboard copy also failed: {ce}"),
-                    };
-                }
-            }
-            self.end_drag_out_session();
+            self.finish_drag_out_ole();
             return;
         }
         // Keep frames coming while a drag-out extraction is in flight, so
         // the OLE drag starts promptly even if the mouse stops moving.
         if self.drag_out_started
             && !self.drag_out_ready
-            && ctx.input(|i| i.pointer.primary_down())
+            && (self.drag_out_pending_drop || ctx.input(|i| i.pointer.primary_down()))
         {
             ctx.request_repaint();
         }
@@ -1828,18 +1839,40 @@ impl BetterWinRarApp {
             match rx.try_recv() {
                 Ok(Ok(paths)) => {
                     self.drag_out_rx = None;
+                    ole_log(&format!("drag_out extraction ready: {} file(s)", paths.len()));
                     self.drag_out_paths = paths;
                     self.drag_out_ready = true;
                 }
                 Ok(Err(e)) => {
                     self.drag_out_rx = None;
                     self.drag_out_ready = false;
+                    let was_pending = self.drag_out_pending_drop;
                     self.status = e;
+                    if was_pending {
+                        self.end_drag_out_session();
+                    }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.drag_out_rx = None;
                 }
+            }
+        }
+        // Fast flick released outside before extraction finished: once
+        // ready, drop at the cursor's current position (still outside).
+        if self.drag_out_pending_drop && self.drag_out_ready {
+            self.drag_out_pending_drop = false;
+            let inside = raw_pointer_pos(ctx)
+                .map(|p| ctx.screen_rect().contains(p))
+                .unwrap_or(false);
+            let pressed = ctx.input(|i| i.pointer.primary_down());
+            if inside || pressed {
+                ole_log("drag_out pending drop cancelled (pointer back inside / pressed)");
+                self.end_drag_out_session();
+                self.status = "Drag cancelled.".into();
+            } else {
+                ole_log("drag_out pending drop: starting OLE at cursor");
+                self.finish_drag_out_ole();
             }
         }
     }
@@ -2372,6 +2405,13 @@ impl BetterWinRarApp {
         if self.video_pinned {
             return;
         }
+        if ole_log_path().is_some() {
+            ole_log(&format!(
+                "preview start '{}' dwell={}ms",
+                entry.name,
+                self.hover_since.elapsed().as_millis()
+            ));
+        }
         self.preview_source_idx = Some(entry_idx);
         self.preview_last_seen = Instant::now();
         let Some(archive) = self.archive_path.clone() else { return };
@@ -2518,6 +2558,7 @@ impl BetterWinRarApp {
                     let data = Arc::new(data);
                     self.preview_mem_cache.insert(key.clone(), data.clone());
                     if self.preview_entry.as_deref() == Some(key.as_str()) {
+                        ole_log(&format!("preview ready '{key}'"));
                         self.preview_frames = build_preview_textures(ctx, &data.frames);
                         self.preview_delays =
                             data.frames.iter().map(|f| Duration::from_millis(f.delay_ms as u64)).collect();
@@ -4262,17 +4303,21 @@ fn video_thumb_and_info(path: &Path, _entry_name: &str) -> (Vec<DecodedFrame>, S
         } else {
             find_media_tool("ffprobe")
         };
-        if let Some(probe) = ffprobe {
-            let mut cmd = std::process::Command::new(&probe);
-            cmd.args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
-                .arg(path);
-            hide_child_console(&mut cmd);
-            if let Ok(out) = cmd.output() {
-                if let Ok(txt) = String::from_utf8(out.stdout) {
-                    duration = txt.trim().parse::<f64>().ok();
-                }
-            }
-        }
+        // Probe the duration on a side thread while the thumbnail frame is
+        // extracted below, instead of serializing two process spawns.
+        let duration_thread = ffprobe.map(|probe| {
+            let path_c = path.to_path_buf();
+            std::thread::spawn(move || {
+                let mut cmd = std::process::Command::new(&probe);
+                cmd.args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
+                    .arg(&path_c);
+                hide_child_console(&mut cmd);
+                cmd.output()
+                    .ok()
+                    .and_then(|out| String::from_utf8(out.stdout).ok())
+                    .and_then(|txt| txt.trim().parse::<f64>().ok())
+            })
+        });
         // thumbnail frame at 2s (falls back to first frame if seek fails)
         let thumb_path = path.with_extension("bwr-thumb.jpg");
         let mut cmd = std::process::Command::new(&ffmpeg);
@@ -4294,6 +4339,11 @@ fn video_thumb_and_info(path: &Path, _entry_name: &str) -> (Vec<DecodedFrame>, S
         if thumb_path.is_file() {
             if let Ok((f, _)) = decode_static_image(&thumb_path, "JPG") {
                 frames = f;
+            }
+        }
+        if let Some(h) = duration_thread {
+            if let Ok(Some(d)) = h.join() {
+                duration = Some(d);
             }
         }
     }
@@ -4408,8 +4458,10 @@ fn ole_log_path() -> Option<PathBuf> {
 fn ole_log(msg: &str) {
     if let Some(p) = ole_log_path() {
         use std::io::Write;
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let ms = START.get_or_init(Instant::now).elapsed().as_millis();
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
-            let _ = writeln!(f, "{msg}");
+            let _ = writeln!(f, "[{ms}ms] {msg}");
         }
     }
 }
@@ -5060,9 +5112,11 @@ fn set_clipboard_files(paths: &[PathBuf]) -> Result<(), String> {
     }
 }
 
-/// Raw OS cursor position (physical pixels converted to egui logical
-/// points). egui stops reporting hover positions outside the window
-/// unless a widget captured the pointer, which drag-out detection needs.
+/// Raw OS cursor position in egui logical points, relative to this
+/// window's content origin (so it is directly comparable with
+/// `screen_rect()` / hover positions on any monitor). egui stops
+/// reporting hover positions outside the window unless a widget
+/// captured the pointer, which drag-out detection needs.
 #[cfg(windows)]
 fn raw_pointer_pos(ctx: &egui::Context) -> Option<egui::Pos2> {
     let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
@@ -5073,7 +5127,12 @@ fn raw_pointer_pos(ctx: &egui::Context) -> Option<egui::Pos2> {
         return None;
     }
     let scale = ctx.pixels_per_point();
-    Some(egui::pos2(pt.x as f32 / scale, pt.y as f32 / scale))
+    let abs = egui::pos2(pt.x as f32 / scale, pt.y as f32 / scale);
+    let origin = ctx.input(|i| i.viewport().inner_rect.map(|r| r.min));
+    Some(match origin {
+        Some(o) => egui::pos2(abs.x - o.x, abs.y - o.y),
+        None => abs,
+    })
 }
 
 #[cfg(not(windows))]
@@ -5290,7 +5349,13 @@ impl eframe::App for BetterWinRarApp {
             // keep frames coming while a hover preview is pending/animating,
             // even if the mouse is perfectly still; streaming video wants
             // a tighter cadence so its 30 fps pacing is not starved
-            let interval = if self.video_frame_rx.is_some() && !self.video_paused { 16 } else { 50 };
+            let interval = if (self.video_frame_rx.is_some() && !self.video_paused)
+                || self.preview_state == PreviewState::Loading
+            {
+                16
+            } else {
+                50
+            };
             ctx.request_repaint_after(Duration::from_millis(interval));
         }
     }
@@ -6732,7 +6797,7 @@ impl BetterWinRarApp {
                 None => {}
             }
 
-            // Hover preview: temp-extract + decode after ~350ms dwell. The
+            // Hover preview: temp-extract + decode after ~150ms dwell. The
             // preview stays pinned while the pointer is inside it (or
             // travelling toward it within a short grace window) so its
             // Play/Pause/Play-video buttons can actually be clicked.
@@ -6783,7 +6848,7 @@ impl BetterWinRarApp {
                             if self.preview_source_idx == Some(idx) {
                                 self.preview_last_seen = Instant::now();
                             }
-                            if self.hover_since.elapsed() >= Duration::from_millis(350) {
+                            if self.hover_since.elapsed() >= Duration::from_millis(150) {
                                 self.start_preview(ctx, idx);
                             }
                         }
@@ -6877,8 +6942,13 @@ impl BetterWinRarApp {
                     self.drag_out_last_ptr = Some(p);
                 }
                 if !self.drag_out_started {
-                    let over_threshold = match (self.drag_out_press_pos, pointer_pos) {
-                        (Some(a), Some(b)) => a.distance(b) > 8.0,
+                    // Use the raw OS cursor position too: egui's hover_pos
+                    // vanishes the moment the pointer leaves the window, so
+                    // a fast flick could jump outside in one frame and
+                    // never register the threshold at all.
+                    let eff_pos = pointer_pos.or_else(|| raw_pointer_pos(ctx));
+                    let over_threshold = match (self.drag_out_press_pos, eff_pos) {
+                        (Some(a), Some(b)) => a.distance(b) > 5.0,
                         _ => false,
                     };
                     if primary_down && over_threshold {
@@ -6909,17 +6979,25 @@ impl BetterWinRarApp {
                             }
                         }
                     } else if outside {
-                        self.status = "Drag-out cancelled (extraction had not finished).".into();
+                        // Released outside before extraction finished (fast
+                        // flick): keep the session alive; poll_drag_out
+                        // starts the OLE drop at the cursor as soon as the
+                        // extraction completes.
+                        self.drag_out_pending_drop = true;
+                        self.status = "Extracting file(s) for drag-out...".into();
+                        ole_log("drag_out released before ready -> pending drop");
                     } else {
                         self.status = "Drop outside the window to copy the file(s), then paste in Explorer (Ctrl+V).".into();
                     }
-                    self.drag_out_started = false;
-                    self.drag_out_ole_started = false;
-                    self.drag_out_press_pos = None;
-                    self.drag_out_press_entry = None;
-                    self.drag_out_rx = None;
-                    self.drag_out_ready = false;
-                    self.drag_out_paths.clear();
+                    if !self.drag_out_pending_drop {
+                        self.drag_out_started = false;
+                        self.drag_out_ole_started = false;
+                        self.drag_out_press_pos = None;
+                        self.drag_out_press_entry = None;
+                        self.drag_out_rx = None;
+                        self.drag_out_ready = false;
+                        self.drag_out_paths.clear();
+                    }
                 }
             }
         });
