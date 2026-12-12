@@ -362,6 +362,8 @@ pub struct BetterWinRarApp {
     hash_display: String,
     show_settings: bool,
     show_about: bool,
+    explorer_installed_exe: Option<String>,
+    explorer_checked_at: Option<Instant>,
 
     settings: Settings,
     theme_dirty: bool,
@@ -546,6 +548,8 @@ impl BetterWinRarApp {
             hash_display: String::new(),
             show_settings: false,
             show_about: false,
+            explorer_installed_exe: None,
+            explorer_checked_at: None,
             settings,
             theme_dirty: false,
         };
@@ -5720,10 +5724,6 @@ impl BetterWinRarApp {
                         ui.close_menu();
                         self.show_settings = true;
                     }
-                    if menu_item(ui, true, None, "Install Explorer right-click menu...", "") {
-                        ui.close_menu();
-                        self.install_explorer_menu();
-                    }
                     ui.separator();
                     match &self.engine {
                         Some(e) => {
@@ -7452,7 +7452,7 @@ impl BetterWinRarApp {
                 ui.label("Extracts to a temp folder, then re-packs in the new format. RAR creation is not possible (proprietary format) — ZIP and 7z are offered instead.");
                 ui.horizontal(|ui| {
                     ui.label("New format:");
-                    egui::ComboBox::from_label("convert_format_combo")
+                    egui::ComboBox::from_id_salt("convert_format_combo")
                         .selected_text(self.convert_format.label())
                         .show_ui(ui, |ui| {
                             for f in CreateFormat::all() {
@@ -7753,6 +7753,7 @@ impl BetterWinRarApp {
         };
         let mut changed = false;
         let mut install_explorer: Option<String> = None;
+        let mut remove_explorer = false;
         let mut set_default_clicked = false;
         egui::Window::new("Settings")
             .open(&mut open)
@@ -7761,7 +7762,7 @@ impl BetterWinRarApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Theme:");
-                    egui::ComboBox::from_label("theme_combo")
+                    egui::ComboBox::from_id_salt("theme_combo")
                         .selected_text(self.settings.theme.clone())
                         .show_ui(ui, |ui| {
                             for t in ["Midnight", "WinRAR", "Dark", "Light"] {
@@ -7820,13 +7821,36 @@ impl BetterWinRarApp {
                         ui.label("7-Zip engine not found — RAR/ISO/multi-volume extraction needs it (install 7-Zip, or drop 7z.exe next to BetterWinRAR.exe).");
                     }
                 }
-                if ui.button("Install Explorer right-click menu...").clicked() {
-                    install_explorer = Some("run".into());
+                // Installed-state line (registry refreshed at most once
+                // a second while this dialog is open).
+                if self
+                    .explorer_checked_at
+                    .map(|t| t.elapsed() >= Duration::from_millis(1000))
+                    .unwrap_or(true)
+                {
+                    self.explorer_installed_exe = crate::explorer::installed_exe();
+                    self.explorer_checked_at = Some(Instant::now());
                 }
+                match &self.explorer_installed_exe {
+                    Some(p) => {
+                        ui.label(format!("Explorer menu installed - right-click verbs run: {p}"));
+                    }
+                    None => {
+                        ui.label("Explorer menu not installed.");
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Install / update Explorer right-click menu").clicked() {
+                        install_explorer = Some("run".into());
+                    }
+                    if ui.button("Remove Explorer menu").clicked() {
+                        remove_explorer = true;
+                    }
+                });
                 if ui.button("Set BetterWinRAR as the Windows default for archives...").clicked() {
                     set_default_clicked = true;
                 }
-                ui.label(RichText::new("Adds WinRAR-style right-click verbs (Open with / Extract here / Extract to a folder; Add to archive / Compress to ZIP on any file) and ZIP/7z/RAR associations for your account only. Uninstall script included.").small().color(Color32::from_rgb(140, 150, 165)));
+                ui.label(RichText::new("Adds WinRAR-style right-click verbs (Open with / Extract here / Extract to a folder; Add to archive / Compress to ZIP on any file) and ZIP/7z/RAR associations for your account only, no admin needed. If you move BetterWinRAR.exe to a different folder later, click Install again so the verbs follow it.").small().color(Color32::from_rgb(140, 150, 165)));
                 ui.separator();
                 ui.label(format!("Settings file (portable): {}", settings_path().display()));
                 ui.label("Passwords are never saved to this file — session only.");
@@ -7846,6 +7870,9 @@ impl BetterWinRarApp {
         }
         if let Some(_) = install_explorer {
             self.install_explorer_menu();
+        }
+        if remove_explorer {
+            self.remove_explorer_menu();
         }
         if set_default_clicked {
             self.set_windows_default();
@@ -7874,66 +7901,32 @@ impl BetterWinRarApp {
     }
 
     fn install_explorer_menu(&mut self) {
-        // Find shell-integration/Install-ExplorerMenu.ps1 next to the exe, or in cwd (dev tree)
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                candidates.push(dir.join("shell-integration").join("Install-ExplorerMenu.ps1"));
-                candidates.push(dir.join("Install-ExplorerMenu.ps1"));
-            }
-        }
-        candidates.push(PathBuf::from("shell-integration").join("Install-ExplorerMenu.ps1"));
-        candidates.push(PathBuf::from("Install-ExplorerMenu.ps1"));
-        let script = if let Some(found) = candidates.iter().find(|p| p.is_file()).cloned() {
-            found
-        } else {
-            // Fallback: script embedded in the exe, written to the temp
-            // folder - works even when only the single .exe was copied.
-            let embedded_path = temp_root().join("betterwinrar-install-explorer.ps1");
-            match std::fs::write(&embedded_path, include_str!("../shell-integration/Install-ExplorerMenu.ps1")) {
-                Ok(()) => embedded_path,
-                Err(e) => {
-                    self.status = format!(
-                        "Explorer script not found next to the exe and could not be written to {}: {e}",
-                        temp_root().display()
-                    );
-                    return;
-                }
-            }
-        };
-        let exe_path = std::env::current_exe()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| "betterwinrar.exe".into());
-        let mut ps = std::process::Command::new("powershell");
-        ps.args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            &script.to_string_lossy(),
-            "-ExePath",
-            &exe_path,
-        ]);
-        hide_child_console(&mut ps);
-        match ps.output() {
-            Ok(out) => {
-                if out.status.success() {
-                    self.status = "Explorer right-click menu installed. Windows 11: click 'Show more options' at the bottom of the right-click menu to see the BetterWinRAR items. For them to fully take over .rar files, also set BetterWinRAR as default (Settings -> Set as Windows default...).".into();
-                } else {
-                    let err = String::from_utf8_lossy(&out.stderr).to_string();
-                    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-                    let detail = err
-                        .lines()
-                        .next()
-                        .or_else(|| stdout.lines().last())
-                        .unwrap_or("unknown error");
-                    self.status = format!("Explorer menu install failed: {detail} (script: {})", script.display());
-                }
+        // Native registry install (src/explorer.rs): works from a lone
+        // downloaded exe - no PowerShell, no script file needed.
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("betterwinrar.exe"));
+        match crate::explorer::install(&exe) {
+            Ok(m) => {
+                self.status = format!(
+                    "{m} To make BetterWinRAR the default app for archives too, use 'Set BetterWinRAR as the Windows default...' here in Settings."
+                );
             }
             Err(e) => {
-                self.status = format!("Could not run PowerShell: {e}");
+                self.status = format!("Explorer menu install failed: {e}");
             }
         }
+        self.explorer_checked_at = None;
+    }
+
+    fn remove_explorer_menu(&mut self) {
+        match crate::explorer::remove() {
+            Ok(m) => {
+                self.status = m;
+            }
+            Err(e) => {
+                self.status = format!("Explorer menu removal failed: {e}");
+            }
+        }
+        self.explorer_checked_at = None;
     }
 
     fn show_info_dialog(&mut self, ctx: &egui::Context) {

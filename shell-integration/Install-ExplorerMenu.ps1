@@ -20,8 +20,10 @@
   README "Roadmap".)
 
 .PARAMETER ExePath
-  Full path to betterwinrar.exe. Defaults to ..\betterwinrar.exe next to
-  this script's folder, then target\release\betterwinrar.exe in a dev tree.
+  Full path to betterwinrar.exe. Defaults to ..\dist\betterwinrar.exe,
+  then ..\betterwinrar.exe, then target\release\betterwinrar.exe in a
+  dev tree. (Or skip the script entirely: in BetterWinRAR, go to
+  Settings -> Explorer integration -> Install.)
 #>
 param([string]$ExePath)
 
@@ -29,8 +31,10 @@ $ErrorActionPreference = 'Stop'
 
 if (-not $ExePath) {
     $candidates = @(
+        (Join-Path $PSScriptRoot '..\dist\betterwinrar.exe'),
         (Join-Path $PSScriptRoot '..\betterwinrar.exe'),
         (Join-Path $PSScriptRoot 'betterwinrar.exe'),
+        (Join-Path $PSScriptRoot '..\dist\BetterWinRAR-new.exe'),
         (Join-Path $PSScriptRoot '..\target\release\betterwinrar.exe')
     )
     foreach ($c in $candidates) {
@@ -66,10 +70,13 @@ foreach ($ext in $extensions) {
     Set-RegValue "$progKey\DefaultIcon" $null "$ExePath,0"
     Set-RegValue "$progKey\shell\open\command" $null "`"$ExePath`" `"%1`""
     Set-RegValue "$progKey\shell\BetterWinRAR.ExtractHere" 'MUIVerb' 'Extract here (BetterWinRAR)'
+    Set-RegValue "$progKey\shell\BetterWinRAR.ExtractHere" 'Icon' "$ExePath,0"
     Set-RegValue "$progKey\shell\BetterWinRAR.ExtractHere\command" $null "`"$ExePath`" --extract-here `"%1`""
     Set-RegValue "$progKey\shell\BetterWinRAR.Open" 'MUIVerb' 'Open with BetterWinRAR'
+    Set-RegValue "$progKey\shell\BetterWinRAR.Open" 'Icon' "$ExePath,0"
     Set-RegValue "$progKey\shell\BetterWinRAR.Open\command" $null "`"$ExePath`" `"%1`""
     Set-RegValue "$progKey\shell\BetterWinRAR.ExtractTo" 'MUIVerb' 'Extract to a folder (BetterWinRAR)'
+    Set-RegValue "$progKey\shell\BetterWinRAR.ExtractTo" 'Icon' "$ExePath,0"
     Set-RegValue "$progKey\shell\BetterWinRAR.ExtractTo\command" $null "`"$ExePath`" --extract-to-folder `"%1`""
 
     Set-RegValue "HKCU:\Software\Classes\.$ext" $null $progId
@@ -78,10 +85,13 @@ foreach ($ext in $extensions) {
     # app (e.g. WinRAR) is still the default handler for the extension.
     $extKey = "HKCU:\Software\Classes\.$ext"
     Set-RegValue "$extKey\shell\BetterWinRAR.ExtractHere" 'MUIVerb' 'Extract here (BetterWinRAR)'
+    Set-RegValue "$extKey\shell\BetterWinRAR.ExtractHere" 'Icon' "$ExePath,0"
     Set-RegValue "$extKey\shell\BetterWinRAR.ExtractHere\command" $null "`"$ExePath`" --extract-here `"%1`""
     Set-RegValue "$extKey\shell\BetterWinRAR.Open" 'MUIVerb' 'Open with BetterWinRAR'
+    Set-RegValue "$extKey\shell\BetterWinRAR.Open" 'Icon' "$ExePath,0"
     Set-RegValue "$extKey\shell\BetterWinRAR.Open\command" $null "`"$ExePath`" `"%1`""
     Set-RegValue "$extKey\shell\BetterWinRAR.ExtractTo" 'MUIVerb' 'Extract to a folder (BetterWinRAR)'
+    Set-RegValue "$extKey\shell\BetterWinRAR.ExtractTo" 'Icon' "$ExePath,0"
     Set-RegValue "$extKey\shell\BetterWinRAR.ExtractTo\command" $null "`"$ExePath`" --extract-to-folder `"%1`""
 }
 
@@ -117,6 +127,7 @@ foreach ($verb in $fileVerbs) {
     $sub, $label, $suffix = $verb[0], $verb[1], $verb[2]
     $k = $cu.CreateSubKey($sub)
     $k.SetValue('MUIVerb', $label)
+    $k.SetValue('Icon', "$ExePath,0")
     $k.Close()
     $kc = $cu.CreateSubKey("$sub\command")
     $kc.SetValue('', "`"$ExePath`"$suffix `"%1`"")

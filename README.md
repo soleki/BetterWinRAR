@@ -40,15 +40,26 @@ settings file (next to the exe) is untouched.
 
 ### Explorer right-click menu + file associations
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\shell-integration\Install-ExplorerMenu.ps1
-# remove again with Uninstall-ExplorerMenu.ps1
+Easiest: in BetterWinRAR open **Options → Settings...**, scroll to
+**Explorer integration**, and click **Install / update Explorer
+right-click menu**. It registers the verbs for this exe's current
+location, for your Windows account only (no admin) — works from a
+lone downloaded exe, no scripts needed. If you move the exe later,
+click Install again so the verbs follow it; **Remove Explorer menu**
+in the same place undoes everything.
+
+Scripting / command line instead:
+
+```
+betterwinrar --install-explorer-menu     # or --remove-explorer-menu
+# or double-click shell-integration\Install-ExplorerMenu.bat
 ```
 
-Adds *Extract here (BetterWinRAR)* on archives and *Compress with
-BetterWinRAR...* on any file/folder, for your user account only (no admin).
-On Windows 11 the classic verbs live under **Show more options** (the modern
-menu needs an MSIX-packaged COM extension — see Roadmap).
+Adds *Open with / Extract here / Extract to a folder (BetterWinRAR)*
+on archives and *Add to archive... / Compress to ZIP (BetterWinRAR)*
+on any file/folder. On Windows 11 the classic verbs live under
+**Show more options** (the modern menu needs an MSIX-packaged COM
+extension — see Roadmap).
 
 ## Tauri + Rust, or egui? — the verdict
 

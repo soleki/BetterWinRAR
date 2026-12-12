@@ -2,6 +2,7 @@
 
 mod app;
 mod archive;
+mod explorer;
 mod theme;
 
 use std::path::{Path, PathBuf};
@@ -40,6 +41,35 @@ fn main() {
             let parsed = parse_args(&args[1..]);
             std::process::exit(cmd_compress_zip_here(&parsed, console_attached));
         }
+        "--install-explorer-menu" => {
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("betterwinrar.exe"));
+            std::process::exit(match explorer::install(&exe) {
+                Ok(m) => {
+                    use std::io::Write;
+                    let _ = writeln!(std::io::stdout(), "{m}");
+                    0
+                }
+                Err(e) => {
+                    use std::io::Write;
+                    let _ = writeln!(std::io::stderr(), "Error: {e}");
+                    1
+                }
+            });
+        }
+        "--remove-explorer-menu" => {
+            std::process::exit(match explorer::remove() {
+                Ok(m) => {
+                    use std::io::Write;
+                    let _ = writeln!(std::io::stdout(), "{m}");
+                    0
+                }
+                Err(e) => {
+                    use std::io::Write;
+                    let _ = writeln!(std::io::stderr(), "Error: {e}");
+                    1
+                }
+            });
+        }
         "list" | "ls" => std::process::exit(cmd_list(&parse_args(&args[1..]))),
         "test" | "t" => std::process::exit(cmd_test(&parse_args(&args[1..]))),
         "extract" | "x" => std::process::exit(cmd_extract(&parse_args(&args[1..]))),
@@ -69,7 +99,8 @@ fn first_arg_is_cli(args: &[String]) -> bool {
         args.first().map(|s| s.as_str()),
         Some(
             "--help" | "-h" | "help" | "--extract-here" | "--extract-to-folder"
-                | "--compress-zip-here" | "list" | "ls" | "test" | "t"
+                | "--compress-zip-here" | "--install-explorer-menu" | "--remove-explorer-menu"
+                | "list" | "ls" | "test" | "t"
                 | "extract" | "x" | "create" | "add" | "a" | "hash" | "split" | "join"
                 | "bench"
         )
@@ -140,6 +171,8 @@ USAGE\n\
   betterwinrar join <first-part.001> [dest]\n\
   betterwinrar bench\n\
   betterwinrar --extract-here <archive>   (used by the Explorer right-click menu)\n\
+  betterwinrar --compress-zip-here <file-or-folder>\n\
+  betterwinrar --install-explorer-menu / --remove-explorer-menu\n\
 \n\
 Formats built in: ZIP, 7z, TAR, TAR.GZ, TAR.BZ2, TAR.XZ, TAR.ZST, GZ, BZ2, XZ, ZST.\n\
 RAR / ISO / CAB / multi-volume are handled through a 7-Zip engine (7z.exe) when found\n\
