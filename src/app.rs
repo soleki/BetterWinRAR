@@ -2934,17 +2934,34 @@ fn parse_github_release(v: &serde_json::Value) -> Result<UpdateRelease, String> 
 }
 
 fn fetch_latest_release() -> Result<UpdateRelease, String> {
-    let url = std::env::var("BETTERWINRAR_UPDATE_API")
+    let api_override = std::env::var("BETTERWINRAR_UPDATE_API")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            format!(
-                "https://api.github.com/repos/{}/releases/latest",
-                update_repo_slug()
-            )
-        });
-    let resp = ureq::get(&url)
+        .filter(|s| !s.is_empty());
+    let url = api_override.clone().unwrap_or_else(|| {
+        format!(
+            "https://api.github.com/repos/{}/releases/latest",
+            update_repo_slug()
+        )
+    });
+    match fetch_via_api(&url) {
+        Ok(r) => Ok(r),
+        Err(api_err) => {
+            // The unauthenticated API is rate-limited per IP (60/hr); the
+            // releases Atom feed on github.com is not. Fall back to it
+            // (except when a test override API URL is in use).
+            if api_override.is_some() {
+                Err(api_err)
+            } else {
+                fetch_via_atom()
+                    .map_err(|e| format!("{api_err}; fallback check also failed: {e}"))
+            }
+        }
+    }
+}
+
+fn fetch_via_api(url: &str) -> Result<UpdateRelease, String> {
+    let resp = ureq::get(url)
         .set("User-Agent", "BetterWinRAR updater")
         .set("Accept", "application/vnd.github+json")
         .call()
@@ -2955,6 +2972,79 @@ fn fetch_latest_release() -> Result<UpdateRelease, String> {
     let v: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("Bad update response: {e}"))?;
     parse_github_release(&v)
+}
+
+fn fetch_via_atom() -> Result<UpdateRelease, String> {
+    let repo = update_repo_slug();
+    let url = format!("https://github.com/{repo}/releases.atom");
+    let resp = ureq::get(&url)
+        .set("User-Agent", "BetterWinRAR updater")
+        .call()
+        .map_err(|e| format!("Update check failed: {e}"))?;
+    let text = resp
+        .into_string()
+        .map_err(|e| format!("Update check failed: {e}"))?;
+    parse_atom_latest(&text, &repo)
+}
+
+/// Parse the first entry of a GitHub releases Atom feed into a release
+/// (asset URLs follow our fixed naming convention; checksum comes from
+/// SHA256SUMS.txt at download time).
+fn parse_atom_latest(text: &str, repo: &str) -> Result<UpdateRelease, String> {
+    let entry = text
+        .split("<entry>")
+        .nth(1)
+        .ok_or_else(|| "Atom feed has no entries".to_string())?;
+    let tag = entry
+        .split("/tag/")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| "Atom entry has no release tag".to_string())?;
+    let version = tag.trim_start_matches('v').trim_start_matches('V').to_string();
+    let notes = entry
+        .split("<content")
+        .nth(1)
+        .and_then(|rest| rest.split('>').nth(1))
+        .and_then(|rest| rest.split("</content>").next())
+        .map(|html_esc| {
+            let unescaped = html_esc
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&apos;", "'")
+                .replace("&amp;", "&");
+            // strip tags, collapse whitespace
+            let mut plain = String::with_capacity(unescaped.len());
+            let mut in_tag = false;
+            for ch in unescaped.chars() {
+                match ch {
+                    '<' => in_tag = true,
+                    '>' => in_tag = false,
+                    _ if !in_tag => plain.push(ch),
+                    _ => {}
+                }
+            }
+            plain
+                .lines()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    Ok(UpdateRelease {
+        version,
+        notes,
+        exe_url: format!(
+            "https://github.com/{repo}/releases/download/{tag}/{UPDATE_ASSET_NAME}"
+        ),
+        sha256: None,
+        sums_url: Some(format!(
+            "https://github.com/{repo}/releases/download/{tag}/{UPDATE_SUMS_NAME}"
+        )),
+    })
 }
 
 fn download_update_file(
@@ -8919,6 +9009,24 @@ mod update_tests {
             parse_sha256_sums(&sums_text, "betterwinrar.exe").as_deref(),
             Some(hashes.sha256.as_str())
         );
+    }
+
+    #[test]
+    fn parse_atom_feed() {
+        let atom = r#"<?xml version="1.0"?><feed><entry>
+            <id>tag:github.com,2008:Repository/1/v1.2.0</id>
+            <link rel="alternate" href="https://github.com/o/r/releases/tag/v1.2.0"/>
+            <title>BetterWinRAR v1.2.0</title>
+            <content type="html">&lt;p&gt;Hello &lt;strong&gt;world&lt;/strong&gt;&lt;/p&gt;</content>
+        </entry></feed>"#;
+        let rel = parse_atom_latest(atom, "o/r").unwrap();
+        assert_eq!(rel.version, "1.2.0");
+        assert_eq!(rel.notes, "Hello world");
+        assert_eq!(
+            rel.exe_url,
+            "https://github.com/o/r/releases/download/v1.2.0/betterwinrar.exe"
+        );
+        assert!(rel.sums_url.unwrap().ends_with("SHA256SUMS.txt"));
     }
 
     #[test]
