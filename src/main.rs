@@ -148,13 +148,73 @@ RAR / ISO / CAB / multi-volume are handled through a 7-Zip engine (7z.exe) when 
     );
 }
 
+/// Logical position near the current cursor, clamped inside its
+/// monitor's work area. Used so Explorer launches open where the
+/// user just right-clicked instead of on the primary display.
+#[cfg(windows)]
+fn cursor_launch_position() -> Option<[f32; 2]> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows_sys::Win32::UI::HiDpi::GetDpiForMonitor;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut pt) } == 0 {
+        return None;
+    }
+    let mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    if mon.is_null() {
+        return None;
+    }
+    let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+    unsafe {
+        let _ = GetDpiForMonitor(mon, 0, &mut dpi_x, &mut dpi_y);
+    }
+    let scale = (dpi_x.max(1) as f32) / 96.0;
+    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if unsafe { GetMonitorInfoW(mon, &mut info) } == 0 {
+        return None;
+    }
+    let work = info.rcWork;
+    let (l, t, r, b) = (
+        work.left as f32 / scale,
+        work.top as f32 / scale,
+        work.right as f32 / scale,
+        work.bottom as f32 / scale,
+    );
+    // Anchor at the cursor (slightly offset), but keep the whole
+    // default 1180x760 window inside the work area when it fits.
+    let cx = pt.x as f32 / scale + 10.0;
+    let cy = pt.y as f32 / scale + 10.0;
+    let x = cx.clamp(l + 8.0, (r - 1180.0).max(l + 8.0));
+    let y = cy.clamp(t + 8.0, (b - 760.0).max(t + 8.0));
+    Some([x, y])
+}
+
+#[cfg(not(windows))]
+fn cursor_launch_position() -> Option<[f32; 2]> {
+    None
+}
+
 fn launch_gui(initial: Option<PathBuf>) {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1180.0, 760.0])
+        .with_min_inner_size([900.0, 560.0])
+        .with_title("BetterWinRAR")
+        .with_decorations(false);
+    // Explorer launches (file associations / right-click verbs): open
+    // the window near the cursor, on the cursor's monitor. Otherwise
+    // eframe puts it on the primary display and the verb looks like
+    // it did nothing when Explorer is on a secondary monitor.
+    #[cfg(windows)]
+    if initial.is_some() {
+        if let Some(pos) = cursor_launch_position() {
+            viewport = viewport.with_position(pos);
+        }
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([900.0, 560.0])
-            .with_title("BetterWinRAR")
-            .with_decorations(false),
+        viewport,
         ..Default::default()
     };
     let result = eframe::run_native(
