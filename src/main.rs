@@ -1,0 +1,584 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
+mod app;
+mod archive;
+mod theme;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+use archive::*;
+use app::BetterWinRarApp;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // GUI launches (no args, or a single archive/file path from Explorer
+    // association / drag-drop) must never open a console window. CLI
+    // subcommands re-attach to the parent terminal so their output shows.
+    if first_arg_is_cli(&args) {
+        attach_parent_console();
+    }
+    if args.is_empty() {
+        launch_gui(None);
+        return;
+    }
+    match args[0].as_str() {
+        "--help" | "-h" | "help" => {
+            print_help();
+        }
+        "--extract-here" => {
+            let parsed = parse_args(&args[1..]);
+            std::process::exit(cmd_extract_here(&parsed));
+        }
+        "--extract-to-folder" => {
+            let parsed = parse_args(&args[1..]);
+            std::process::exit(cmd_extract_to_folder(&parsed));
+        }
+        "--compress-zip-here" => {
+            let parsed = parse_args(&args[1..]);
+            std::process::exit(cmd_compress_zip_here(&parsed));
+        }
+        "list" | "ls" => std::process::exit(cmd_list(&parse_args(&args[1..]))),
+        "test" | "t" => std::process::exit(cmd_test(&parse_args(&args[1..]))),
+        "extract" | "x" => std::process::exit(cmd_extract(&parse_args(&args[1..]))),
+        "create" | "add" | "a" => std::process::exit(cmd_create(&parse_args(&args[1..]))),
+        "hash" => std::process::exit(cmd_hash(&parse_args(&args[1..]))),
+        "split" => std::process::exit(cmd_split(&parse_args(&args[1..]))),
+        "join" => std::process::exit(cmd_join(&parse_args(&args[1..]))),
+        "bench" => std::process::exit(cmd_bench()),
+        other => {
+            let p = PathBuf::from(other);
+            if p.is_file() {
+                launch_gui(Some(p));
+            } else {
+                eprintln!("Unknown command: {other}\n");
+                print_help();
+                std::process::exit(2);
+            }
+        }
+    }
+}
+
+fn first_arg_is_cli(args: &[String]) -> bool {
+    matches!(
+        args.first().map(|s| s.as_str()),
+        Some(
+            "--help" | "-h" | "help" | "--extract-here" | "--extract-to-folder"
+                | "--compress-zip-here" | "list" | "ls" | "test" | "t"
+                | "extract" | "x" | "create" | "add" | "a" | "hash" | "split" | "join"
+                | "bench"
+        )
+    )
+}
+
+#[cfg(windows)]
+fn attach_parent_console() {
+    // ATTACH_PARENT_PROCESS: borrow the launching terminal's console so
+    // CLI println!/eprintln! output is visible. No-op when double-clicked.
+    unsafe {
+        let _ = windows_sys::Win32::System::Console::AttachConsole(
+            windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console() {}
+
+fn print_help() {
+    println!(
+        "BetterWinRAR {} — free, no-nag archive manager\n\
+\n\
+USAGE\n\
+  betterwinrar                     Open the GUI\n\
+  betterwinrar <archive>           Open an archive in the GUI\n\
+\n\
+  betterwinrar list <archive> [--password PW]\n\
+  betterwinrar test <archive> [--password PW]\n\
+  betterwinrar extract <archive> [dest] [--password PW] [--smart] [--skip-existing]\n\
+  betterwinrar create <dest.zip|dest.7z|dest.tar.gz...> <inputs...> [--level 0-9] [--password PW] [--comment TEXT]\n\
+  betterwinrar hash <file>\n\
+  betterwinrar split <file> <part-size-MB>\n\
+  betterwinrar join <first-part.001> [dest]\n\
+  betterwinrar bench\n\
+  betterwinrar --extract-here <archive>   (used by the Explorer right-click menu)\n\
+\n\
+Formats built in: ZIP, 7z, TAR, TAR.GZ, TAR.BZ2, TAR.XZ, TAR.ZST, GZ, BZ2, XZ, ZST.\n\
+RAR / ISO / CAB / multi-volume are handled through a 7-Zip engine (7z.exe) when found\n\
+(near the exe, on PATH, or in Program Files\\7-Zip). Set BETTERWINRAR_7Z to override.",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn launch_gui(initial: Option<PathBuf>) {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1180.0, 760.0])
+            .with_min_inner_size([900.0, 560.0])
+            .with_title("BetterWinRAR"),
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        "BetterWinRAR",
+        options,
+        Box::new(move |cc| Ok(Box::new(BetterWinRarApp::new(cc, initial)))),
+    );
+    if let Err(e) = result {
+        eprintln!("Failed to start BetterWinRAR: {e}");
+        std::process::exit(1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tiny CLI parser (no clap dependency: same feature set, smaller binary)
+// ---------------------------------------------------------------------------
+
+struct CliParsed {
+    pos: Vec<String>,
+    password: Option<String>,
+    level: Option<u8>,
+    comment: String,
+    smart: bool,
+    skip_existing: bool,
+}
+
+fn parse_args(args: &[String]) -> CliParsed {
+    let mut out = CliParsed {
+        pos: Vec::new(),
+        password: None,
+        level: None,
+        comment: String::new(),
+        smart: false,
+        skip_existing: false,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        let take_value = |i: &mut usize| -> String {
+            if *i + 1 < args.len() {
+                *i += 1;
+                args[*i].clone()
+            } else {
+                String::new()
+            }
+        };
+        if a == "--password" {
+            out.password = Some(take_value(&mut i));
+        } else if let Some(v) = a.strip_prefix("--password=") {
+            out.password = Some(v.to_string());
+        } else if a == "--level" {
+            out.level = take_value(&mut i).parse().ok();
+        } else if let Some(v) = a.strip_prefix("--level=") {
+            out.level = v.parse().ok();
+        } else if a == "--comment" {
+            out.comment = take_value(&mut i);
+        } else if a == "--smart" {
+            out.smart = true;
+        } else if a == "--skip-existing" {
+            out.skip_existing = true;
+        } else if a.starts_with("--") {
+            // unknown flag: skip its value if the next token isn't a flag/path we need
+            // (conservative: just skip the flag itself)
+        } else {
+            out.pos.push(a.clone());
+        }
+        i += 1;
+    }
+    out
+}
+
+fn cli_progress() -> impl FnMut(ProgressEvent) {
+    let mut last_pct = -1i32;
+    move |ev: ProgressEvent| {
+        let pct = if ev.total > 0 {
+            ((ev.done as f64 / ev.total as f64) * 100.0) as i32
+        } else {
+            -1
+        };
+        if pct != last_pct || ev.total == 0 {
+            last_pct = pct;
+            if ev.total > 0 {
+                eprint!("\r{} {} — {} ", pct, "%", ev.current);
+            } else {
+                eprint!("\r{}", ev.current);
+            }
+            use std::io::Write;
+            let _ = std::io::stderr().flush();
+        }
+    }
+}
+
+fn need_pos<'a>(parsed: &'a CliParsed, idx: usize, usage: &str) -> &'a String {
+    match parsed.pos.get(idx) {
+        Some(s) => s,
+        None => {
+            eprintln!("{usage}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn cmd_list(parsed: &CliParsed) -> i32 {
+    let archive = need_pos(parsed, 0, "Usage: betterwinrar list <archive> [--password PW]");
+    match list_entries(Path::new(archive), parsed.password.as_deref()) {
+        Ok(entries) => {
+            println!(
+                "{:>12} {:>12}  {:<16} {:<10} {}",
+                "Size", "Packed", "Modified", "CRC32", "Name"
+            );
+            let (mut tsize, mut tpacked) = (0u64, 0u64);
+            for e in &entries {
+                tsize += e.size;
+                tpacked += e.packed;
+                println!(
+                    "{:>12} {:>12}  {:<16} {:<10} {}",
+                    if e.is_dir { "-".to_string() } else { format_bytes(e.size) },
+                    if e.packed > 0 { format_bytes(e.packed) } else { "-".into() },
+                    e.modified.map(format_epoch).unwrap_or_else(|| "-".into()),
+                    e.crc.map(|c| format!("{c:08X}")).unwrap_or_else(|| "-".into()),
+                    e.name
+                );
+            }
+            println!("\n{} entries — {} uncompressed", entries.len(), format_bytes(tsize));
+            let _ = tpacked;
+            0
+        }
+        Err(e) => {
+            eprintln!("Error: {e}");
+            1
+        }
+    }
+}
+
+/// Archive file stem for smart destination folders:
+/// `movie.part2.rar` -> `movie`, `a.tar.gz` -> `a`, `x.zip` -> `x`.
+fn archive_stem(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let lower = name.to_lowercase();
+    for suf in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"] {
+        if let Some(s) = lower.strip_suffix(suf) {
+            return name[..s.len()].to_string();
+        }
+    }
+    if let Some(pos) = lower.find(".part") {
+        return name[..pos].to_string();
+    }
+    let mut stem = name.as_str();
+    if let Some(pos) = lower.rfind('.') {
+        let tail = &lower[pos + 1..];
+        if tail.len() == 3 && tail.chars().all(|c| c.is_ascii_digit()) {
+            stem = &name[..pos];
+        }
+    }
+    Path::new(stem)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| stem.to_string())
+}
+
+fn cmd_extract_to_folder(parsed: &CliParsed) -> i32 {
+    let archive_str = need_pos(parsed, 0, "Usage: betterwinrar --extract-to-folder <archive>");
+    let archive = Path::new(archive_str);
+    let parent = archive.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+    let dest = parent.join(archive_stem(archive));
+    if dest.is_file() {
+        eprintln!("{} exists and is a file - refusing to extract into it.", dest.display());
+        return 1;
+    }
+    run_extract(archive, &dest, parsed.password.clone(), true, OverwritePolicy::Overwrite)
+}
+
+fn cmd_compress_zip_here(parsed: &CliParsed) -> i32 {
+    let path_str = need_pos(parsed, 0, "Usage: betterwinrar --compress-zip-here <file-or-folder>");
+    let path = Path::new(path_str);
+    if !path.exists() {
+        eprintln!("Not found: {}", path.display());
+        return 2;
+    }
+    // WinRAR's Add-to-"<name>.rar" equivalent (ZIP instead of proprietary RAR):
+    // telegram -> telegram.zip next to the selection.
+    let dest = path.with_extension("zip");
+    if dest.exists() {
+        eprintln!("{} already exists - refusing to overwrite.", dest.display());
+        return 1;
+    }
+    let opts = CreateOptions {
+        format: CreateFormat::Zip,
+        level: 5,
+        password: parsed.password.clone(),
+        comment: String::new(),
+    };
+    let cancel = AtomicBool::new(false);
+    let mut prog = cli_progress();
+    match create_archive(&[path.to_path_buf()], &dest, &opts, &cancel, &mut prog) {
+        Ok(rep) => {
+            eprintln!();
+            println!("Created {} ({}, {} in)", dest.display(), format_bytes(rep.bytes_out), format_bytes(rep.bytes_in));
+            0
+        }
+        Err(e) => {
+            eprintln!("\nError: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_extract_here(parsed: &CliParsed) -> i32 {
+    let archive_str = need_pos(parsed, 0, "Usage: betterwinrar --extract-here <archive>");
+    let archive = Path::new(archive_str);
+    let dest = archive.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+    run_extract(archive, &dest, parsed.password.clone(), true, OverwritePolicy::Overwrite)
+}
+
+fn cmd_extract(parsed: &CliParsed) -> i32 {
+    let archive_str = need_pos(parsed, 0, "Usage: betterwinrar extract <archive> [dest] [--password PW] [--smart]");
+    let archive = Path::new(archive_str);
+    let dest = parsed
+        .pos
+        .get(1)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let policy = if parsed.skip_existing {
+        OverwritePolicy::Skip
+    } else {
+        OverwritePolicy::Overwrite
+    };
+    run_extract(archive, &dest, parsed.password.clone(), parsed.smart, policy)
+}
+
+fn run_extract(archive: &Path, dest: &Path, password: Option<String>, smart: bool, policy: OverwritePolicy) -> i32 {
+    let cancel = AtomicBool::new(false);
+    let mut prog = cli_progress();
+    // low-space pre-check, CLI edition
+    if let Ok(entries) = list_entries(archive, password.as_deref()) {
+        let needed: u64 = entries.iter().map(|e| e.file_count_size()).sum();
+        if needed > 0 {
+            if let Some(free) = free_space(dest) {
+                if free < needed + needed / 20 {
+                    eprintln!(
+                        "Not enough free space in {}: need about {}, only {} available. Refusing before touching anything.",
+                        dest.display(),
+                        format_bytes(needed),
+                        format_bytes(free)
+                    );
+                    return 1;
+                }
+            }
+        }
+    }
+    let opts = ExtractOptions { password, smart, overwrite: policy, selected: None };
+    match extract_archive(archive, dest, &opts, &cancel, &mut prog) {
+        Ok(rep) => {
+            eprintln!();
+            println!(
+                "Extracted {} file(s), {} skipped, {} failed to {}",
+                rep.extracted,
+                rep.skipped,
+                rep.failed.len(),
+                dest.display()
+            );
+            for f in &rep.failed {
+                eprintln!("  FAILED: {f}");
+            }
+            if rep.failed.is_empty() { 0 } else { 1 }
+        }
+        Err(e) => {
+            eprintln!("\nError: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_test(parsed: &CliParsed) -> i32 {
+    let archive = need_pos(parsed, 0, "Usage: betterwinrar test <archive> [--password PW]");
+    let cancel = AtomicBool::new(false);
+    let mut prog = cli_progress();
+    match test_archive(Path::new(archive), parsed.password.as_deref(), &cancel, &mut prog) {
+        Ok(rep) => {
+            eprintln!();
+            if rep.bad.is_empty() {
+                println!("OK: {} entries verified", rep.checked);
+                0
+            } else {
+                println!("FAILED: {} bad entries", rep.bad.len());
+                for b in &rep.bad {
+                    println!("  {b}");
+                }
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!("\nError: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_create(parsed: &CliParsed) -> i32 {
+    let dest_str = need_pos(parsed, 0, "Usage: betterwinrar create <dest.zip|dest.7z|dest.tar.gz> <inputs...> [--level 0-9] [--password PW]");
+    if parsed.pos.len() < 2 {
+        eprintln!("create needs at least one input file/folder");
+        return 2;
+    }
+    let dest = Path::new(dest_str);
+    let format = dest
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(CreateFormat::from_extension)
+        .unwrap_or(CreateFormat::Zip);
+    let inputs: Vec<PathBuf> = parsed.pos[1..].iter().map(PathBuf::from).collect();
+    let opts = CreateOptions {
+        format,
+        level: parsed.level.unwrap_or(5),
+        password: parsed.password.clone(),
+        comment: parsed.comment.clone(),
+    };
+    let cancel = AtomicBool::new(false);
+    let mut prog = cli_progress();
+    match create_archive(&inputs, dest, &opts, &cancel, &mut prog) {
+        Ok(rep) => {
+            eprintln!();
+            println!(
+                "Created {} ({}, {} in -> {} out)",
+                dest.display(),
+                rep.entries,
+                format_bytes(rep.bytes_in),
+                format_bytes(rep.bytes_out)
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("\nError: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_hash(parsed: &CliParsed) -> i32 {
+    let file = need_pos(parsed, 0, "Usage: betterwinrar hash <file>");
+    match hash_file(Path::new(file)) {
+        Ok(h) => {
+            println!("SHA-256  {}", h.sha256);
+            println!("MD5      {}", h.md5);
+            println!("Size     {} ({})", h.size, format_bytes(h.size));
+            0
+        }
+        Err(e) => {
+            eprintln!("Error: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_split(parsed: &CliParsed) -> i32 {
+    let file = need_pos(parsed, 0, "Usage: betterwinrar split <file> <part-size-MB>");
+    let mb: u64 = parsed
+        .pos
+        .get(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(100);
+    let cancel = AtomicBool::new(false);
+    let mut prog = cli_progress();
+    match split_file(Path::new(file), mb * 1024 * 1024, &cancel, &mut prog) {
+        Ok(parts) => {
+            eprintln!();
+            println!("Split into {} part(s):", parts.len());
+            for p in &parts {
+                println!("  {}", p.display());
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("\nError: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_join(parsed: &CliParsed) -> i32 {
+    let first = need_pos(parsed, 0, "Usage: betterwinrar join <first-part.001> [dest]");
+    let first_path = Path::new(first);
+    let dest = parsed
+        .pos
+        .get(1)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| joined_name(first_path));
+    let cancel = AtomicBool::new(false);
+    let mut prog = cli_progress();
+    match join_parts(first_path, &dest, &cancel, &mut prog) {
+        Ok(n) => {
+            eprintln!();
+            println!("Joined into {} ({})", dest.display(), format_bytes(n));
+            0
+        }
+        Err(e) => {
+            eprintln!("\nError: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_bench() -> i32 {
+    let dir = temp_root().join("betterwinrar-bench");
+    let _ = std::fs::remove_dir_all(&dir);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("Error: {e}");
+        return 1;
+    }
+    // 8 MiB of mildly compressible data (text-ish pattern via LCG)
+    let mut state: u64 = 0x9E3779B97F4A7C15;
+    let mut data = Vec::with_capacity(8 * 1024 * 1024);
+    let words = b"betterwinrar benchmark the quick brown fox jumps over the lazy dog 0123456789 ";
+    while data.len() < 8 * 1024 * 1024 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let idx = ((state >> 33) as usize) % words.len();
+        data.push(words[idx]);
+    }
+    let src = dir.join("data.bin");
+    if let Err(e) = std::fs::write(&src, &data) {
+        eprintln!("Error: {e}");
+        return 1;
+    }
+    let cancel = AtomicBool::new(false);
+    let run = |label: &str, format: CreateFormat| {
+        let dest = dir.join(format!("bench.{}", format.extension()));
+        let mut prog = |_ev: ProgressEvent| {};
+        let start = std::time::Instant::now();
+        let opts = CreateOptions { format, level: 5, password: None, comment: String::new() };
+        match create_archive(&[src.clone()], &dest, &opts, &cancel, &mut prog) {
+            Ok(rep) => {
+                let secs = start.elapsed().as_secs_f64();
+                let mbps = (rep.bytes_in as f64 / 1024.0 / 1024.0) / secs;
+                println!(
+                    "{label:<14} compress {:>7.1} MB/s   {} -> {}",
+                    mbps,
+                    format_bytes(rep.bytes_in),
+                    format_bytes(rep.bytes_out)
+                );
+                let outdir = dir.join(format!("bench-out-{}", format.extension()));
+                let start2 = std::time::Instant::now();
+                let _ = extract_archive(
+                    &dest,
+                    &outdir,
+                    &ExtractOptions::default(),
+                    &cancel,
+                    &mut prog,
+                );
+                let secs2 = start2.elapsed().as_secs_f64();
+                let mbps2 = (rep.bytes_in as f64 / 1024.0 / 1024.0) / secs2;
+                println!("{label:<14} extract   {:>7.1} MB/s", mbps2);
+            }
+            Err(e) => println!("{label:<14} FAILED: {e}"),
+        }
+    };
+    println!("BetterWinRAR bench — 8 MiB test file\n");
+    run("ZIP", CreateFormat::Zip);
+    run("7z (LZMA2)", CreateFormat::SevenZ);
+    run("TAR.GZ", CreateFormat::TarGz);
+    run("TAR.ZST", CreateFormat::TarZst);
+    let _ = std::fs::remove_dir_all(&dir);
+    0
+}

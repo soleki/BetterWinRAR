@@ -1,0 +1,50 @@
+[package]
+name = "betterwinrar"
+version = "1.1.0"
+edition = "2021"
+description = "BetterWinRAR - fast, free, no-nag archive manager (extract/create ZIP, 7z, TAR, RAR and more)"
+license = "MIT"
+rust-version = "1.85"
+
+[[bin]]
+name = "betterwinrar"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.29", default-features = true }
+egui = "0.29"
+egui_extras = "0.29"
+zip = { version = "=2.4.2", features = ["chrono"] }
+sevenz-rust2 = { version = "0.16", features = ["zstd", "lz4", "brotli", "deflate"] }
+tar = "0.4"
+flate2 = { version = "1", features = ["rust_backend"] }
+bzip2 = "0.4"
+xz2 = "0.1"
+zstd = "0.13"
+chrono = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "tiff", "ico"] }
+rodio = { version = "0.19", features = ["symphonia-all"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+md5 = "0.7"
+rfd = "0.15"
+opener = "0.7"
+fs2 = "0.4"
+ureq = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_Foundation", "Win32_System_Ole", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
+# Native Media Foundation decoding (video frames + AAC/M4A audio) so media
+# previews work on a machine with no ffmpeg/ffprobe installed. FFmpeg, when
+# present, is still preferred for exotic codecs.
+windows = { version = "0.58", features = ["Win32_Media_MediaFoundation"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+opt-level = 3

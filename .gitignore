@@ -1,0 +1,4 @@
+/target
+/dist/*.exe
+betterwinrar-settings.json
+*.log
