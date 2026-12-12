@@ -1101,7 +1101,11 @@ impl BetterWinRarApp {
         let (tx, rx) = mpsc::channel::<UpdateMsg>();
         self.update_rx = Some(rx);
         std::thread::spawn(move || {
-            let r = fetch_latest_release();
+            let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(fetch_latest_release)) {
+                Ok(r) => r,
+                Err(_) => Err("Update check failed unexpectedly".to_string()),
+            };
+            ole_log(&format!("update check thread result: {r:?}"));
             let _ = tx.send(UpdateMsg::Checked(r));
         });
     }
@@ -1116,14 +1120,11 @@ impl BetterWinRarApp {
         let (tx, rx) = mpsc::channel::<UpdateMsg>();
         self.update_rx = Some(rx);
         std::thread::spawn(move || {
-            match download_update_file(&tx, &rel) {
-                Ok(p) => {
-                    let _ = tx.send(UpdateMsg::Downloaded(Ok(p)));
-                }
-                Err(e) => {
-                    let _ = tx.send(UpdateMsg::Downloaded(Err(e)));
-                }
-            }
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                download_update_file(&tx, &rel)
+            }))
+            .unwrap_or_else(|_| Err("Update download failed unexpectedly".to_string()));
+            let _ = tx.send(UpdateMsg::Downloaded(r));
         });
     }
 
@@ -1172,6 +1173,13 @@ impl BetterWinRarApp {
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     terminal = true;
+                    // Worker vanished without a result: don't stay stuck
+                    // in Checking/Downloading forever.
+                    if matches!(self.update_state, UpdateState::Checking | UpdateState::Downloading { .. }) {
+                        ole_log("poll_updates: worker disconnected without result");
+                        self.update_state =
+                            UpdateState::Failed("Update check failed (connection lost).".to_string());
+                    }
                     break;
                 }
             }
@@ -9009,6 +9017,17 @@ mod update_tests {
             parse_sha256_sums(&sums_text, "betterwinrar.exe").as_deref(),
             Some(hashes.sha256.as_str())
         );
+    }
+
+    #[test]
+    fn live_fetch_latest() {
+        if std::env::var("BWR_MF_TEST_UPDATE_LIVE").ok().as_deref() != Some("1") {
+            return;
+        }
+        let t0 = Instant::now();
+        let r = fetch_latest_release();
+        println!("live fetch in {:?}: {:?}", t0.elapsed(), r);
+        assert!(r.is_ok(), "live fetch failed: {:?}", r.err());
     }
 
     #[test]
