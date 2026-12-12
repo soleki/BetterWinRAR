@@ -5166,7 +5166,7 @@ impl eframe::App for BetterWinRarApp {
             .and_then(|i| self.entries.get(i))
             .map(|e| preview_kind_of(&e.name).map(|k| self.preview_allowed(k)).unwrap_or(false))
             .unwrap_or(false);
-        if self.job.is_some() || hovering_previewable || self.preview_state == PreviewState::Loading || self.audio_playing || self.preview_entry.is_some() {
+        if self.job.is_some() || hovering_previewable || self.preview_state == PreviewState::Loading || self.audio_playing || self.preview_entry.is_some() || self.update_rx.is_some() {
             // keep frames coming while a hover preview is pending/animating,
             // even if the mouse is perfectly still; streaming video wants
             // a tighter cadence so its 30 fps pacing is not starved
