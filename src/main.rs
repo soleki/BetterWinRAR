@@ -15,9 +15,11 @@ fn main() {
     // GUI launches (no args, or a single archive/file path from Explorer
     // association / drag-drop) must never open a console window. CLI
     // subcommands re-attach to the parent terminal so their output shows.
-    if first_arg_is_cli(&args) {
-        attach_parent_console();
-    }
+    let console_attached = if first_arg_is_cli(&args) {
+        attach_parent_console()
+    } else {
+        false
+    };
     if args.is_empty() {
         launch_gui(None);
         return;
@@ -36,7 +38,7 @@ fn main() {
         }
         "--compress-zip-here" => {
             let parsed = parse_args(&args[1..]);
-            std::process::exit(cmd_compress_zip_here(&parsed));
+            std::process::exit(cmd_compress_zip_here(&parsed, console_attached));
         }
         "list" | "ls" => std::process::exit(cmd_list(&parse_args(&args[1..]))),
         "test" | "t" => std::process::exit(cmd_test(&parse_args(&args[1..]))),
@@ -48,7 +50,10 @@ fn main() {
         "bench" => std::process::exit(cmd_bench()),
         other => {
             let p = PathBuf::from(other);
-            if p.is_file() {
+            if p.exists() {
+                // Files AND folders: archives open in the GUI, anything
+                // else (incl. folders from the "Add to archive..." verb)
+                // opens the create dialog.
                 launch_gui(Some(p));
             } else {
                 eprintln!("Unknown command: {other}\n");
@@ -72,18 +77,51 @@ fn first_arg_is_cli(args: &[String]) -> bool {
 }
 
 #[cfg(windows)]
-fn attach_parent_console() {
+fn attach_parent_console() -> bool {
     // ATTACH_PARENT_PROCESS: borrow the launching terminal's console so
-    // CLI println!/eprintln! output is visible. No-op when double-clicked.
+    // CLI output is visible. False when launched from Explorer (no
+    // console to attach to) - callers then report errors via dialog.
     unsafe {
-        let _ = windows_sys::Win32::System::Console::AttachConsole(
+        windows_sys::Win32::System::Console::AttachConsole(
             windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
+        ) != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console() -> bool {
+    true
+}
+
+/// Report a verb failure: to stderr when we have a console, otherwise as
+/// a dialog (Explorer launches have nowhere else to show it - silent
+/// failure is why "nothing happens" bugs go unnoticed).
+fn verb_error(console_attached: bool, msg: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{msg}");
+    if !console_attached {
+        message_box("BetterWinRAR", msg);
+    }
+}
+
+#[cfg(windows)]
+fn message_box(title: &str, msg: &str) {
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    unsafe {
+        let _ = windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+            std::ptr::null_mut(),
+            wide(msg).as_ptr(),
+            wide(title).as_ptr(),
+            windows_sys::Win32::UI::WindowsAndMessaging::MB_OK
+                | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
         );
     }
 }
 
 #[cfg(not(windows))]
-fn attach_parent_console() {}
+fn message_box(_title: &str, _msg: &str) {}
 
 fn print_help() {
     println!(
@@ -198,13 +236,16 @@ fn cli_progress() -> impl FnMut(ProgressEvent) {
         };
         if pct != last_pct || ev.total == 0 {
             last_pct = pct;
-            if ev.total > 0 {
-                eprint!("\r{} {} — {} ", pct, "%", ev.current);
-            } else {
-                eprint!("\r{}", ev.current);
-            }
+            // Ignore write errors: headless Explorer-verb launches may
+            // have no valid std handles, and eprint! would panic there.
             use std::io::Write;
-            let _ = std::io::stderr().flush();
+            let mut err = std::io::stderr();
+            if ev.total > 0 {
+                let _ = write!(err, "\r{} {} — {} ", pct, "%", ev.current);
+            } else {
+                let _ = write!(err, "\r{}", ev.current);
+            }
+            let _ = err.flush();
         }
     }
 }
@@ -292,19 +333,42 @@ fn cmd_extract_to_folder(parsed: &CliParsed) -> i32 {
     run_extract(archive, &dest, parsed.password.clone(), true, OverwritePolicy::Overwrite)
 }
 
-fn cmd_compress_zip_here(parsed: &CliParsed) -> i32 {
+fn cmd_compress_zip_here(parsed: &CliParsed, console_attached: bool) -> i32 {
     let path_str = need_pos(parsed, 0, "Usage: betterwinrar --compress-zip-here <file-or-folder>");
     let path = Path::new(path_str);
     if !path.exists() {
-        eprintln!("Not found: {}", path.display());
+        verb_error(console_attached, &format!("Not found: {}", path.display()));
         return 2;
     }
     // WinRAR's Add-to-"<name>.rar" equivalent (ZIP instead of proprietary RAR):
-    // telegram -> telegram.zip next to the selection.
-    let dest = path.with_extension("zip");
+    // telegram -> telegram.zip next to the selection. If that name is
+    // taken, fall back to "telegram (1).zip" etc. instead of silently
+    // doing nothing.
+    let mut dest = path.with_extension("zip");
     if dest.exists() {
-        eprintln!("{} already exists - refusing to overwrite.", dest.display());
-        return 1;
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "archive".to_string());
+        let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let mut chosen: Option<PathBuf> = None;
+        for i in 1..1000 {
+            let cand = parent.join(format!("{stem} ({i}).zip"));
+            if !cand.exists() {
+                chosen = Some(cand);
+                break;
+            }
+        }
+        match chosen {
+            Some(c) => dest = c,
+            None => {
+                verb_error(
+                    console_attached,
+                    &format!("Could not find a free name for {}.zip in {}", stem, parent.display()),
+                );
+                return 1;
+            }
+        }
     }
     let opts = CreateOptions {
         format: CreateFormat::Zip,
@@ -316,12 +380,21 @@ fn cmd_compress_zip_here(parsed: &CliParsed) -> i32 {
     let mut prog = cli_progress();
     match create_archive(&[path.to_path_buf()], &dest, &opts, &cancel, &mut prog) {
         Ok(rep) => {
-            eprintln!();
-            println!("Created {} ({}, {} in)", dest.display(), format_bytes(rep.bytes_out), format_bytes(rep.bytes_in));
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "");
+            let _ = writeln!(
+                std::io::stdout(),
+                "Created {} ({}, {} in)",
+                dest.display(),
+                format_bytes(rep.bytes_out),
+                format_bytes(rep.bytes_in)
+            );
             0
         }
         Err(e) => {
-            eprintln!("\nError: {e}");
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "");
+            verb_error(console_attached, &format!("Error creating {}: {e}", dest.display()));
             1
         }
     }

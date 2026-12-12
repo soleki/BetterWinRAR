@@ -550,7 +550,7 @@ impl BetterWinRarApp {
             theme_dirty: false,
         };
         match initial {
-            Some(p) if is_archive_path(&p) => app.open_archive_job(p, None),
+            Some(p) if p.is_file() && is_archive_path(&p) => app.open_archive_job(p, None),
             Some(p) if p.exists() => app.open_create_dialog(vec![p], false),
             _ => {}
         }
@@ -5894,7 +5894,16 @@ impl BetterWinRarApp {
                         self.open_archive_job(p, None);
                     }
                 }
-                let addr_width = (ui.available_width() * 0.60).max(220.0);
+                // Responsive widths: reserve room for Browse / Password /
+                // Filter FIRST, then give the address field the rest.
+                // (Previously the address took 60% up front with a 220px
+                // floor, pushing Filter past the right edge - and out of
+                // sight - whenever the window was narrowed.)
+                let avail = ui.available_width();
+                let password_w = if avail >= 780.0 { 110.0 } else { 84.0 };
+                let filter_w = if avail >= 780.0 { 160.0 } else { 108.0 };
+                let reserve = 84.0 + 28.0 + 66.0 + password_w + 28.0 + 48.0 + filter_w + 28.0;
+                let addr_width = ((avail - reserve).max(150.0)).min((avail * 0.62).max(150.0));
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.address_text)
                         .desired_width(addr_width)
@@ -5923,7 +5932,7 @@ impl BetterWinRarApp {
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.archive_password_input)
                         .password(true)
-                        .desired_width(110.0)
+                        .desired_width(password_w)
                         .hint_text("(if needed)"),
                 );
                 if resp.changed() {
@@ -5938,7 +5947,7 @@ impl BetterWinRarApp {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.filter)
                         .id_source("main_filter")
-                        .desired_width(160.0)
+                        .desired_width(filter_w)
                         .hint_text("find entries"),
                 );
                 if !self.filter.is_empty() && ui.button("x").on_hover_text("Clear filter").clicked() {
@@ -7056,7 +7065,7 @@ impl BetterWinRarApp {
                 if !self.create_add_mode {
                     ui.horizontal(|ui| {
                         ui.label("Format:");
-                        egui::ComboBox::from_label("format_combo_create")
+                        egui::ComboBox::from_id_salt("format_combo_create")
                             .selected_text(self.create_format.label())
                             .show_ui(ui, |ui| {
                                 for f in CreateFormat::all() {
@@ -7064,7 +7073,7 @@ impl BetterWinRarApp {
                                 }
                             });
                         ui.label("Level:");
-                        egui::ComboBox::from_label("level_combo_create")
+                        egui::ComboBox::from_id_salt("level_combo_create")
                             .selected_text(
                                 LEVEL_PRESETS
                                     .iter()
@@ -7122,7 +7131,7 @@ impl BetterWinRarApp {
                     });
                     ui.horizontal(|ui| {
                         ui.label("Split into volumes:");
-                        egui::ComboBox::from_label("split_combo_create")
+                        egui::ComboBox::from_id_salt("split_combo_create")
                             .selected_text(SPLIT_PRESETS[self.create_split_idx].0)
                             .show_ui(ui, |ui| {
                                 for (i, (label, _)) in SPLIT_PRESETS.iter().enumerate() {
