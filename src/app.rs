@@ -264,7 +264,8 @@ pub struct BetterWinRarApp {
     preview_hover_entry: Option<usize>,
     hover_since: Instant,
     preview_entry: Option<String>,
-    preview_failed_key: Option<String>,
+    preview_failed_keys: std::collections::HashSet<String>,
+    preview_pw_dismissed_key: Option<String>,
     preview_attempt_used_empty: bool,
     preview_state: PreviewState,
     preview_rx: Option<mpsc::Receiver<PreviewEvent>>,
@@ -455,7 +456,8 @@ impl BetterWinRarApp {
             preview_hover_entry: None,
             hover_since: Instant::now(),
             preview_entry: None,
-            preview_failed_key: None,
+            preview_failed_keys: std::collections::HashSet::new(),
+            preview_pw_dismissed_key: None,
             preview_attempt_used_empty: true,
             preview_state: PreviewState::Idle,
             preview_rx: None,
@@ -917,6 +919,7 @@ impl BetterWinRarApp {
         self.tree_rows = tab.tree_rows.clone();
         self.collapsed_paths = tab.collapsed_paths.clone();
         self.all_dir_paths = tab.all_dir_paths.clone();
+        self.preview_pw_dismissed_key = None;
     }
 
     fn switch_tab(&mut self, idx: usize) {
@@ -1423,12 +1426,17 @@ impl BetterWinRarApp {
         let pw = self.password_input.clone();
         self.show_password_prompt = false;
         if pw.is_empty() {
+            self.dismiss_preview_password_prompt();
             self.pending_pw_action = None;
+            self.password_input.clear();
             return;
         }
         self.current_password = Some(pw.clone());
         self.archive_password_input = pw.clone();
         self.password_input.clear();
+        // This one password unlocks the whole archive: forget every
+        // earlier preview failure so all files can preview now.
+        self.clear_preview_password_failures();
         match self.pending_pw_action.take() {
             Some(PendingPasswordAction::OpenArchive(p)) => self.open_archive_job(p, Some(pw)),
             Some(PendingPasswordAction::Extract { dest, smart, open_after, selected, force_space }) => {
@@ -1437,7 +1445,6 @@ impl BetterWinRarApp {
             Some(PendingPasswordAction::Test) => self.dispatch_test(),
             Some(PendingPasswordAction::OpenEntry(name)) => self.dispatch_open_entry(name),
             Some(PendingPasswordAction::Preview(name)) => {
-                self.preview_failed_key = None;
                 if let Some(idx) = self.entries.iter().position(|e| e.name == name) {
                     self.start_preview(ctx, idx);
                 }
@@ -2349,6 +2356,10 @@ impl BetterWinRarApp {
         self.stop_audio();
         self.stop_video_stream();
         self.preview_entry = None;
+        // A fresh hover (after leaving the entry) may ask for the
+        // password again - only an explicit dismiss while still
+        // hovering suppresses it, and that ends here.
+        self.preview_pw_dismissed_key = None;
         self.preview_state = PreviewState::Idle;
         self.preview_frames.clear();
         self.preview_delays.clear();
@@ -2397,11 +2408,49 @@ impl BetterWinRarApp {
         self.save_settings();
     }
 
+    fn preview_key_for(&self, entry_name: &str) -> Option<String> {
+        self.archive_path
+            .as_ref()
+            .map(|a| format!("{}|{}", a.display(), entry_name))
+    }
+
+    /// Remember that the user dismissed the password prompt for the
+    /// pending Preview action, so we don't nag again while they are
+    /// still hovering that entry. Leaving and re-hovering clears this
+    /// (via clear_preview_display), so the prompt can show again then.
+    fn dismiss_preview_password_prompt(&mut self) {
+        let preview_name = match &self.pending_pw_action {
+            Some(PendingPasswordAction::Preview(name)) => Some(name.clone()),
+            _ => None,
+        };
+        if let Some(name) = preview_name {
+            if let Some(key) = self.preview_key_for(&name) {
+                self.preview_pw_dismissed_key = Some(key);
+            }
+        }
+    }
+
+    fn cancel_password_prompt(&mut self) {
+        self.dismiss_preview_password_prompt();
+        self.pending_pw_action = None;
+        self.password_input.clear();
+        self.show_password_prompt = false;
+    }
+
+    /// A password was just entered/changed (dialog or top Password
+    /// field): every earlier preview failure for this archive may now
+    /// succeed, so forget them all - one password unlocks all files.
+    fn clear_preview_password_failures(&mut self) {
+        self.preview_failed_keys.clear();
+        self.preview_pw_dismissed_key = None;
+    }
+
     fn purge_preview(&mut self) {
         purge_preview_cache();
         self.preview_mem_cache.clear();
         self.preview_rx = None;
-        self.preview_failed_key = None;
+        self.preview_failed_keys.clear();
+        self.preview_pw_dismissed_key = None;
         self.preview_hover_entry = None;
         self.clear_preview_display();
     }
@@ -2467,7 +2516,14 @@ impl BetterWinRarApp {
         {
             return;
         }
-        if self.preview_failed_key.as_deref() == Some(key.as_str()) {
+        if self.preview_failed_keys.contains(&key)
+            || (self
+                .current_password
+                .as_deref()
+                .map(|p| p.is_empty())
+                .unwrap_or(true)
+                && self.preview_pw_dismissed_key.as_deref() == Some(key.as_str()))
+        {
             self.preview_entry = Some(key);
             self.preview_state = PreviewState::Failed;
             self.preview_kind = kind;
@@ -2509,13 +2565,17 @@ impl BetterWinRarApp {
             if self.show_password_prompt {
                 return;
             }
-            self.preview_failed_key = Some(key.clone());
             self.preview_info = "Password needed to preview this file.".into();
             self.preview_state = PreviewState::Failed;
             self.pending_pw_action = Some(PendingPasswordAction::Preview(entry.name.clone()));
             self.password_input.clear();
             self.show_password_prompt = true;
             self.status = "This file is password-protected — enter the password to preview it.".into();
+            return;
+        }
+        // While any password prompt is on screen, don't spawn new
+        // preview extractions (they would fail and re-trigger prompts).
+        if self.show_password_prompt {
             return;
         }
         self.preview_attempt_used_empty = pw_empty;
@@ -2656,21 +2716,40 @@ impl BetterWinRarApp {
                         self.any_encrypted(),
                         kind,
                     );
-                    self.preview_failed_key = Some(key.clone());
-                    if pw_failure && self.preview_attempt_used_empty && !self.show_password_prompt {
-                        if let Some(name) = self
+                    let dismissed =
+                        self.preview_pw_dismissed_key.as_deref() == Some(key.as_str());
+                    let prompt_for_password = pw_failure
+                        && self.preview_attempt_used_empty
+                        && !self.show_password_prompt
+                        && !dismissed;
+                    if prompt_for_password {
+                        let name = self
                             .preview_source_idx
                             .and_then(|i| self.entries.get(i))
-                            .map(|e| e.name.clone())
-                        {
-                            self.pending_pw_action =
-                                Some(PendingPasswordAction::Preview(name));
-                            self.password_input.clear();
-                            self.show_password_prompt = true;
-                            self.status = "This file is password-protected — enter the password to preview it.".into();
+                            .map(|e| e.name.clone());
+                        match name {
+                            Some(name) => {
+                                self.pending_pw_action =
+                                    Some(PendingPasswordAction::Preview(name));
+                                self.password_input.clear();
+                                self.show_password_prompt = true;
+                                self.status = "This file is password-protected — enter the password to preview it.".into();
+                            }
+                            None => {
+                                self.preview_failed_keys.insert(key.clone());
+                            }
                         }
-                    } else if pw_failure {
-                        self.status = "Preview failed: the password was incorrect. Re-enter it in the Password field, then hover the file again.".into();
+                    } else {
+                        // Password failures with no password tried are NOT
+                        // hard failures: a later hover (after leaving and
+                        // returning, or after entering a password) must be
+                        // able to prompt/retry again.
+                        if !(pw_failure && self.preview_attempt_used_empty) {
+                            self.preview_failed_keys.insert(key.clone());
+                        }
+                        if pw_failure && !self.preview_attempt_used_empty {
+                            self.status = "Preview failed: the password was incorrect. Re-enter it in the Password field, then hover the file again.".into();
+                        }
                     }
                     if self.preview_entry.as_deref() == Some(key.as_str()) {
                         self.preview_state = PreviewState::Failed;
@@ -5393,8 +5472,7 @@ impl eframe::App for BetterWinRarApp {
                 if let Some(job) = &self.job {
                     job.cancel.store(true, Ordering::Relaxed);
                 }
-                self.show_password_prompt = false;
-                self.pending_pw_action = None;
+                self.cancel_password_prompt();
             }
             if ctrl_a && !has_focus && !self.entries.is_empty() {
                 self.selected = if self.filter.is_empty() {
@@ -6038,8 +6116,8 @@ impl BetterWinRarApp {
                     } else {
                         Some(self.archive_password_input.clone())
                     };
-                    // A manually edited password may fix a failed preview.
-                    self.preview_failed_key = None;
+                    // A manually edited password unlocks every preview.
+                    self.clear_preview_password_failures();
                 }
                 ui.separator();
                 ui.label("Filter:");
@@ -7541,8 +7619,7 @@ impl BetterWinRarApp {
         if confirmed {
             self.submit_password(ctx);
         } else if !open || cancelled {
-            self.pending_pw_action = None;
-            self.password_input.clear();
+            self.cancel_password_prompt();
         }
     }
 

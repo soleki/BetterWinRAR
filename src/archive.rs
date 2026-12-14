@@ -2228,10 +2228,24 @@ pub fn extract_entry_to_cache(
     };
     let cancel = AtomicBool::new(false);
     let mut progress = |_ev: ProgressEvent| {};
-    let result = extract_archive(archive, &staging, &opts, &cancel, &mut progress);
-    if let Err(e) = result {
+    let report = match extract_archive(archive, &staging, &opts, &cancel, &mut progress) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    };
+    // Built-in extractors report per-entry failures (e.g. wrong
+    // password) inside the report while still returning Ok, possibly
+    // leaving a partial file behind. Never cache that as a good
+    // preview - a later attempt with the right password must re-extract.
+    if !report.failed.is_empty() {
         let _ = std::fs::remove_dir_all(&staging);
-        return Err(e);
+        return Err(report.failed.join("\n"));
+    }
+    if report.extracted == 0 {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(format!("Entry not found in archive: {entry_name}"));
     }
     let staged = safe_join(&staging, entry_name)?;
     if !staged.is_file() {
