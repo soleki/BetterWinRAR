@@ -867,6 +867,7 @@ pub fn hide_child_console(cmd: &mut Command) {
 fn run_engine_capture(engine: &Path, args: &[std::ffi::OsString]) -> Result<String, String> {
     let mut cmd = Command::new(engine);
     cmd.args(args);
+    cmd.stdin(std::process::Stdio::null());
     hide_child_console(&mut cmd);
     let out = cmd
         .output()
@@ -948,9 +949,10 @@ fn list_external(path: &Path, password: Option<&str>) -> Result<Vec<EntryInfo>, 
         "-slt".into(),
         "-sccUTF-8".into(),
     ];
-    if let Some(pw) = password.filter(|p| !p.is_empty()) {
-        args.push(format!("-p{pw}").into());
-    }
+    // Always pass a password (possibly empty) so 7-Zip fails fast on
+    // encrypted archives instead of prompting on stdin - which, from a
+    // GUI process with no console, hangs forever.
+    args.push(format!("-p{}", password.unwrap_or("")).into());
     args.push("--".into());
     args.push(path.as_os_str().into());
     let text = run_engine_capture(&engine, &args)?;
@@ -1362,9 +1364,9 @@ fn extract_external(
         if opts.overwrite == OverwritePolicy::Skip { "-aos".into() } else { "-aoa".into() },
         format!("-o{}", dest.display()).into(),
     ];
-    if let Some(pw) = opts.password.as_deref().filter(|p| !p.is_empty()) {
-        args.push(format!("-p{pw}").into());
-    }
+    // Always pass -p (empty when unknown): prevents 7-Zip from blocking
+    // on an interactive password prompt when run headless from the GUI.
+    args.push(format!("-p{}", opts.password.as_deref().unwrap_or("")).into());
     args.push("--".into());
     args.push(path.as_os_str().into());
     if let Some(sel) = &opts.selected {
@@ -1373,7 +1375,7 @@ fn extract_external(
         }
     }
     let mut cmd = Command::new(&engine);
-    cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     hide_child_console(&mut cmd);
     let mut child = cmd
         .spawn()
@@ -1614,9 +1616,7 @@ pub fn test_archive(
         ArchiveKind::External => {
             let engine = find_external_engine().ok_or_else(engine_missing_msg)?;
             let mut args: Vec<std::ffi::OsString> = vec!["t".into()];
-            if let Some(pw) = password.filter(|p| !p.is_empty()) {
-                args.push(format!("-p{pw}").into());
-            }
+            args.push(format!("-p{}", password.unwrap_or("")).into());
             args.push("--".into());
             args.push(path.as_os_str().into());
             let mut cmd = Command::new(&engine);

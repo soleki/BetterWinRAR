@@ -159,6 +159,7 @@ enum PendingPasswordAction {
     },
     Test,
     OpenEntry(String),
+    Preview(String),
 }
 
 struct PendingExtract {
@@ -264,6 +265,7 @@ pub struct BetterWinRarApp {
     hover_since: Instant,
     preview_entry: Option<String>,
     preview_failed_key: Option<String>,
+    preview_attempt_used_empty: bool,
     preview_state: PreviewState,
     preview_rx: Option<mpsc::Receiver<PreviewEvent>>,
     preview_frames: Vec<egui::TextureHandle>,
@@ -454,6 +456,7 @@ impl BetterWinRarApp {
             hover_since: Instant::now(),
             preview_entry: None,
             preview_failed_key: None,
+            preview_attempt_used_empty: true,
             preview_state: PreviewState::Idle,
             preview_rx: None,
             preview_frames: Vec::new(),
@@ -1416,7 +1419,7 @@ impl BetterWinRarApp {
         }
     }
 
-    fn submit_password(&mut self) {
+    fn submit_password(&mut self, ctx: &egui::Context) {
         let pw = self.password_input.clone();
         self.show_password_prompt = false;
         if pw.is_empty() {
@@ -1433,6 +1436,12 @@ impl BetterWinRarApp {
             }
             Some(PendingPasswordAction::Test) => self.dispatch_test(),
             Some(PendingPasswordAction::OpenEntry(name)) => self.dispatch_open_entry(name),
+            Some(PendingPasswordAction::Preview(name)) => {
+                self.preview_failed_key = None;
+                if let Some(idx) = self.entries.iter().position(|e| e.name == name) {
+                    self.start_preview(ctx, idx);
+                }
+            }
             None => {
                 if let Some(p) = self.archive_path.clone() {
                     self.open_archive_job(p, Some(pw));
@@ -2397,6 +2406,35 @@ impl BetterWinRarApp {
         self.clear_preview_display();
     }
 
+    /// Does this preview-extraction failure look like a missing/wrong
+    /// password (as opposed to a corrupt entry or unsupported codec)?
+    fn looks_like_password_failure(
+        message: &str,
+        entry_encrypted: bool,
+        any_encrypted: bool,
+        kind: ArchiveKind,
+    ) -> bool {
+        let m = message.to_lowercase();
+        if m.contains("password")
+            || m.contains("encrypted")
+            || m.contains("decrypt")
+            || m.contains("data error")
+            || m.contains("headers error")
+        {
+            return true;
+        }
+        // Built-in ZIP/7z extraction reports per-entry failures inside
+        // its report instead of erroring, so the preview cache helper
+        // surfaces them only as a missing staged file. With no password
+        // supplied that almost always means the entry is encrypted.
+        if m.contains("entry not found") {
+            return entry_encrypted
+                || any_encrypted
+                || matches!(kind, ArchiveKind::Zip | ArchiveKind::SevenZ | ArchiveKind::External);
+        }
+        false
+    }
+
     fn start_preview(&mut self, ctx: &egui::Context, entry_idx: usize) {
         let Some(entry) = self.entries.get(entry_idx).cloned() else { return };
         if entry.is_dir {
@@ -2457,6 +2495,30 @@ impl BetterWinRarApp {
             self.preview_state = PreviewState::Ready;
             return;
         }
+        // Password gate: never send an encrypted entry to extraction
+        // without a password - just ask for it (Extract/Test/OpenEntry
+        // already do this via ensure_password; preview was missing it
+        // and either failed cryptically or, for RAR via 7-Zip, hung
+        // waiting on a password prompt the user could never see).
+        let pw_empty = self
+            .current_password
+            .as_deref()
+            .map(|p| p.is_empty())
+            .unwrap_or(true);
+        if pw_empty && (entry.encrypted || self.any_encrypted()) {
+            if self.show_password_prompt {
+                return;
+            }
+            self.preview_failed_key = Some(key.clone());
+            self.preview_info = "Password needed to preview this file.".into();
+            self.preview_state = PreviewState::Failed;
+            self.pending_pw_action = Some(PendingPasswordAction::Preview(entry.name.clone()));
+            self.password_input.clear();
+            self.show_password_prompt = true;
+            self.status = "This file is password-protected — enter the password to preview it.".into();
+            return;
+        }
+        self.preview_attempt_used_empty = pw_empty;
         self.preview_state = PreviewState::Loading;
         let (tx, rx) = mpsc::channel();
         self.preview_rx = Some(rx);
@@ -2578,10 +2640,45 @@ impl BetterWinRarApp {
                     }
                 }
                 Ok(PreviewEvent::Failed { key, message }) => {
+                    let entry_encrypted = self
+                        .preview_source_idx
+                        .and_then(|i| self.entries.get(i))
+                        .map(|e| e.encrypted)
+                        .unwrap_or(false);
+                    let kind = self
+                        .archive_path
+                        .as_deref()
+                        .map(detect_kind)
+                        .unwrap_or(ArchiveKind::Unknown);
+                    let pw_failure = Self::looks_like_password_failure(
+                        &message,
+                        entry_encrypted,
+                        self.any_encrypted(),
+                        kind,
+                    );
                     self.preview_failed_key = Some(key.clone());
+                    if pw_failure && self.preview_attempt_used_empty && !self.show_password_prompt {
+                        if let Some(name) = self
+                            .preview_source_idx
+                            .and_then(|i| self.entries.get(i))
+                            .map(|e| e.name.clone())
+                        {
+                            self.pending_pw_action =
+                                Some(PendingPasswordAction::Preview(name));
+                            self.password_input.clear();
+                            self.show_password_prompt = true;
+                            self.status = "This file is password-protected — enter the password to preview it.".into();
+                        }
+                    } else if pw_failure {
+                        self.status = "Preview failed: the password was incorrect. Re-enter it in the Password field, then hover the file again.".into();
+                    }
                     if self.preview_entry.as_deref() == Some(key.as_str()) {
                         self.preview_state = PreviewState::Failed;
-                        self.preview_info = message;
+                        self.preview_info = if pw_failure {
+                            "Password needed (or incorrect) for this file.".into()
+                        } else {
+                            message
+                        };
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -5941,6 +6038,8 @@ impl BetterWinRarApp {
                     } else {
                         Some(self.archive_password_input.clone())
                     };
+                    // A manually edited password may fix a failed preview.
+                    self.preview_failed_key = None;
                 }
                 ui.separator();
                 ui.label("Filter:");
@@ -6865,7 +6964,17 @@ impl BetterWinRarApp {
                     None => {
                         self.preview_hover_entry = None;
                         self.preview_closed_for = None;
-                        let grace_ms = if near_preview { 700 } else { 180 };
+                        // A preview that is still loading gets a long
+                        // grace: the user may be dealing with a password
+                        // dialog or a slow external extraction right now,
+                        // and must not lose the card before it arrives.
+                        let grace_ms = if self.preview_state == PreviewState::Loading {
+                            5000
+                        } else if near_preview {
+                            700
+                        } else {
+                            180
+                        };
                         if self.preview_last_seen.elapsed() >= Duration::from_millis(grace_ms) {
                             ole_log(&format!("clear via hover-none grace={grace_ms} pointer={pointer_pos:?} rect={:?}", self.preview_overlay_rect));
                             self.clear_preview_display();
@@ -7430,7 +7539,7 @@ impl BetterWinRarApp {
             });
         self.show_password_prompt = open && !cancelled;
         if confirmed {
-            self.submit_password();
+            self.submit_password(ctx);
         } else if !open || cancelled {
             self.pending_pw_action = None;
             self.password_input.clear();
@@ -9015,6 +9124,37 @@ impl BetterWinRarApp {
                 }
             });
         self.show_about = open && !cancelled;
+    }
+}
+
+#[cfg(test)]
+mod preview_pw_tests {
+    use super::*;
+
+    #[test]
+    fn classifier_recognizes_password_failures() {
+        let f = BetterWinRarApp::looks_like_password_failure;
+        assert!(f("Wrong password", false, false, ArchiveKind::External));
+        assert!(f(
+            "7-Zip extraction failed:\nERROR: Wrong password : pic.png",
+            false,
+            false,
+            ArchiveKind::External
+        ));
+        assert!(f("password required", false, false, ArchiveKind::SevenZ));
+        assert!(f("Cannot open 7z archive: Data Error", false, false, ArchiveKind::SevenZ));
+        assert!(f("Entry not found in archive: pic.png", true, false, ArchiveKind::Zip));
+        assert!(f("Entry not found in archive: pic.png", false, false, ArchiveKind::SevenZ));
+        assert!(f("Entry not found in archive: pic.png", false, false, ArchiveKind::External));
+    }
+
+    #[test]
+    fn classifier_rejects_other_failures() {
+        let f = BetterWinRarApp::looks_like_password_failure;
+        assert!(!f("cannot decode image: format error", false, false, ArchiveKind::Zip));
+        assert!(!f("Entry not found in archive: x", false, false, ArchiveKind::Tar));
+        assert!(!f("unsupported codec", true, true, ArchiveKind::Zip));
+        assert!(!f("Cannot open ZIP archive: invalid Zip archive", false, false, ArchiveKind::Zip));
     }
 }
 
