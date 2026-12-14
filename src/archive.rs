@@ -797,9 +797,10 @@ fn single_entry(path: &Path, kind: ArchiveKind) -> EntryInfo {
 pub fn find_external_engine() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("BETTERWINRAR_7Z") {
         let pb = PathBuf::from(&p);
-        if pb.is_file() {
-            return Some(pb);
-        }
+        // An explicitly configured engine path is authoritative: if it
+        // is set but the file is missing, report no engine rather than
+        // silently falling back to some other 7z.exe on the system.
+        return if pb.is_file() { Some(pb) } else { None };
     }
     // next to our own exe (portable bundle)
     if let Ok(exe) = std::env::current_exe() {
@@ -843,7 +844,8 @@ pub fn find_external_engine() -> Option<PathBuf> {
 
 fn engine_missing_msg() -> String {
     "This format (RAR / ISO / multi-volume / …) needs the free 7-Zip engine. \
-     Install 7-Zip from 7-zip.org, or put 7z.exe next to BetterWinRAR.exe, \
+     BetterWinRAR can install it for you (Options menu -> Install 7-Zip engine...), \
+     or install 7-Zip from 7-zip.org, or put 7z.exe next to BetterWinRAR.exe, \
      or set the BETTERWINRAR_7Z environment variable. ZIP, 7z and TAR work \
      with zero external dependencies."
         .to_string()

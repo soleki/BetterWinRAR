@@ -96,7 +96,9 @@ still fully themed (dark/light, accent colour, resizable columns).
 so like PeaZip/7-Zip we create ZIP and 7z instead. RAR extraction uses the
 official 7-Zip engine when found: next to `betterwinrar.exe`, on your
 `PATH`, in `%ProgramFiles%\7-Zip`, or via the `BETTERWINRAR_7Z` env var.
-ZIP/7z/TAR are pure Rust and need **zero** external tools.
+ZIP/7z/TAR are pure Rust and need **zero** external tools. If 7-Zip isn't
+installed yet, BetterWinRAR offers on first run to download and install
+it for you (or anytime via **Options → Install 7-Zip engine...**).
 
 ² Generic split/join: split produces `file.zip.001`, `.002`, …; join checks
 the sequence and **names the exact missing volume** instead of failing

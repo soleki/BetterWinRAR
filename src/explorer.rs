@@ -7,7 +7,7 @@
 //! keys, same verbs) so the script and the in-app installer are
 //! interchangeable.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::archive::{hide_child_console, temp_root};
 
@@ -278,6 +278,138 @@ pub fn installed_exe() -> Option<String> {
     }
 }
 
+/// Official 7-Zip download page.
+pub const SEVENZIP_DOWNLOAD_PAGE: &str = "https://www.7-zip.org/download.html";
+
+/// Fallback x64 installer URL (7-Zip 26.06, GitHub release asset) used
+/// when the download page cannot be fetched or parsed.
+const SEVENZIP_FALLBACK_URL: &str =
+    "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.exe";
+
+/// Extract the Windows x64 installer URL from the 7-Zip download page
+/// HTML. Handles absolute GitHub URLs and relative `a/7zNNNN-x64.exe`
+/// links; skips arm64 / msi / extra-archive entries.
+pub fn find_x64_installer_url(html: &str) -> Option<String> {
+    let mut from = 0usize;
+    while let Some(rel) = html[from..].find("-x64.exe") {
+        let url_end = from + rel + "-x64.exe".len();
+        let start = html[..from + rel]
+            .rfind(|c: char| c == '"' || c == '\'' || c == '(' || c.is_whitespace())
+            .map(|p| p + 1)
+            .unwrap_or(from + rel);
+        let cand = &html[start..url_end];
+        if let Some(file) = cand.rsplit('/').next() {
+            let digits = file
+                .strip_prefix("7z")
+                .and_then(|rest| rest.split('-').next());
+            if let Some(digits) = digits {
+                if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                    if cand.starts_with("http") {
+                        return Some(cand.to_string());
+                    }
+                    if let Some(stripped) = cand.strip_prefix("a/") {
+                        return Some(format!("https://www.7-zip.org/a/{stripped}"));
+                    }
+                    if cand.starts_with('/') {
+                        return Some(format!("https://www.7-zip.org{cand}"));
+                    }
+                }
+            }
+        }
+        from = url_end;
+    }
+    None
+}
+
+/// Resolve the official 7-Zip x64 installer URL. The
+/// BETTERWINRAR_7Z_INSTALLER_URL env var overrides it (mirrors/tests).
+pub fn sevenzip_installer_url() -> String {
+    if let Ok(u) = std::env::var("BETTERWINRAR_7Z_INSTALLER_URL") {
+        if u.starts_with("http") {
+            return u;
+        }
+    }
+    if let Ok(resp) = ureq::get(SEVENZIP_DOWNLOAD_PAGE)
+        .set("User-Agent", "BetterWinRAR")
+        .call()
+    {
+        if let Ok(html) = resp.into_string() {
+            if let Some(u) = find_x64_installer_url(&html) {
+                return u;
+            }
+        }
+    }
+    SEVENZIP_FALLBACK_URL.to_string()
+}
+
+/// Download the official 7-Zip x64 installer into the temp folder and
+/// return its path. The caller launches it (its own UAC prompt handles
+/// elevation).
+pub fn download_7zip_installer() -> Result<PathBuf, String> {
+    use std::io::{Read as _, Write as _};
+    let url = sevenzip_installer_url();
+    let dir = temp_root().join("betterwinrar-7zip");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+    let dest = dir.join("7z-installer.exe");
+    let _ = std::fs::remove_file(&dest);
+    let resp = ureq::get(&url)
+        .set("User-Agent", "BetterWinRAR")
+        .call()
+        .map_err(|e| format!("Download failed ({url}): {e}"))?;
+    let mut reader = resp.into_reader();
+    let mut file = std::fs::File::create(&dest)
+        .map_err(|e| format!("Cannot create {}: {e}", dest.display()))?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Download failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])
+            .map_err(|e| format!("Cannot write {}: {e}", dest.display()))?;
+    }
+    file.flush().ok();
+    drop(file);
+    let len = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+    if len == 0 {
+        let _ = std::fs::remove_file(&dest);
+        return Err("Downloaded 7-Zip installer is empty.".to_string());
+    }
+    Ok(dest)
+}
+
+fn pe_header_ok(bytes: &[u8]) -> bool {
+    if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
+        return false;
+    }
+    let pe_off = u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
+    bytes.len() >= pe_off + 4 && &bytes[pe_off..pe_off + 4] == b"PE\0\0"
+}
+
+/// Launch a downloaded installer after verifying it really is a
+/// Windows PE executable. Spawning a non-PE ".exe" from this GUI
+/// process can fall back to ShellExecute, which pops a system error
+/// dialog and blocks - the header check makes corrupt downloads fail
+/// instantly and cleanly instead.
+pub fn launch_installer(path: &Path) -> Result<(), String> {
+    use std::io::Read as _;
+    let mut buf = Vec::new();
+    let mut f = std::fs::File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    f.by_ref()
+        .take(64 * 1024)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    if !pe_header_ok(&buf) {
+        return Err("downloaded file is not a valid Windows executable".to_string());
+    }
+    match std::process::Command::new(path).spawn() {
+        Ok(_child) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,5 +456,35 @@ mod tests {
         assert!(reg.contains("\"BetterWinRAR\"=-"));
         assert!(reg.contains("[-HKEY_CURRENT_USER\\Software\\Classes\\*\\shell\\BetterWinRAR.CompressZip]"));
         assert!(reg.contains("[-HKEY_CURRENT_USER\\Software\\Classes\\Directory\\shell\\BetterWinRAR.Compress]"));
+    }
+
+    #[test]
+    fn find_x64_installer_url_picks_x64_exe() {
+        let html = r#"<a href="https://github.com/ip7z/7zip/releases/download/26.06/7z2606-arm64.exe">arm</a>
+<a href="https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.exe">x64</a>"#;
+        assert_eq!(
+            find_x64_installer_url(html).as_deref(),
+            Some("https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.exe")
+        );
+        let html2 = r#"<a href="a/7z2301-x64.msi">msi</a> <a href="a/7z2301-x64.exe">exe</a>"#;
+        assert_eq!(
+            find_x64_installer_url(html2).as_deref(),
+            Some("https://www.7-zip.org/a/7z2301-x64.exe")
+        );
+        assert_eq!(find_x64_installer_url("<p>nothing here</p>"), None);
+    }
+
+    #[test]
+    fn pe_header_validation() {
+        assert!(!pe_header_ok(b"this is not a real installer"));
+        assert!(!pe_header_ok(&[]));
+        let mut buf = vec![0u8; 128];
+        buf[0] = b'M';
+        buf[1] = b'Z';
+        buf[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        buf[0x40..0x44].copy_from_slice(b"PE\0\0");
+        assert!(pe_header_ok(&buf));
+        buf[0x40] = b'X';
+        assert!(!pe_header_ok(&buf));
     }
 }

@@ -48,6 +48,9 @@ pub struct Settings {
     pub preview_video: bool,
     #[serde(default = "default_true")]
     pub preview_audio: bool,
+    /// User permanently declined the first-run 7-Zip engine offer
+    #[serde(default)]
+    pub engine_prompt_dismissed: bool,
 }
 
 impl Default for Settings {
@@ -64,6 +67,7 @@ impl Default for Settings {
             preview_image: true,
             preview_video: true,
             preview_audio: true,
+            engine_prompt_dismissed: false,
         }
     }
 }
@@ -250,6 +254,10 @@ pub struct BetterWinRarApp {
     current_password: Option<String>,
     archive_password_input: String,
     engine: Option<PathBuf>,
+    show_engine_prompt: bool,
+    engine_download_rx: Option<mpsc::Receiver<Result<PathBuf, String>>>,
+    engine_installer_launched_at: Option<Instant>,
+    engine_prompt_error: Option<String>,
     tabs: Vec<ArchiveTabState>,
     active_tab: usize,
     next_tab_id: u64,
@@ -443,6 +451,10 @@ impl BetterWinRarApp {
             current_password: None,
             archive_password_input: String::new(),
             engine: find_external_engine(),
+            show_engine_prompt: false,
+            engine_download_rx: None,
+            engine_installer_launched_at: None,
+            engine_prompt_error: None,
             tabs: vec![ArchiveTabState::empty(0)],
             active_tab: 0,
             next_tab_id: 1,
@@ -562,6 +574,9 @@ impl BetterWinRarApp {
             Some(p) if p.is_file() && is_archive_path(&p) => app.open_archive_job(p, None),
             Some(p) if p.exists() => app.open_create_dialog(vec![p], false),
             _ => {}
+        }
+        if app.engine.is_none() && !app.settings.engine_prompt_dismissed {
+            app.show_engine_prompt = true;
         }
         app.check_for_updates(false);
         app
@@ -5446,6 +5461,7 @@ impl eframe::App for BetterWinRarApp {
         self.poll_job();
         self.poll_updates(ctx);
         self.poll_preview(ctx);
+        self.poll_engine_install(ctx);
         self.poll_drag_out(ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
             purge_preview_cache();
@@ -5506,6 +5522,7 @@ impl eframe::App for BetterWinRarApp {
         self.show_extract_to_dialog(ctx);
         self.show_overwrite_dialog(ctx);
         self.show_password_dialog(ctx);
+        self.show_engine_prompt_dialog(ctx);
         self.show_convert_dialog(ctx);
         self.show_split_dialog(ctx);
         self.show_join_dialog(ctx);
@@ -5906,6 +5923,11 @@ impl BetterWinRarApp {
                         }
                         None => {
                             ui.label("7-Zip engine: not found (RAR needs it)");
+                            if menu_item(ui, true, None, "Install 7-Zip engine...", "") {
+                                ui.close_menu();
+                                self.engine_prompt_error = None;
+                                self.show_engine_prompt = true;
+                            }
                         }
                     }
                     if menu_item(ui, true, Some(ToolbarIcon::Find), "Re-detect 7-Zip engine", "") {
@@ -7583,6 +7605,130 @@ impl BetterWinRarApp {
         }
     }
 
+    fn start_7zip_install(&mut self) {
+        if self.engine_download_rx.is_some() {
+            return;
+        }
+        self.engine_prompt_error = None;
+        let (tx, rx) = mpsc::channel();
+        self.engine_download_rx = Some(rx);
+        self.status = "Downloading the 7-Zip installer...".into();
+        ole_log("engine install: download thread started");
+        std::thread::spawn(move || {
+            let result = crate::explorer::download_7zip_installer();
+            ole_log(&format!("engine install: download result: {result:?}"));
+            let _ = tx.send(result);
+        });
+    }
+
+    fn poll_engine_install(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.engine_download_rx {
+            match rx.try_recv() {
+                Ok(Ok(path)) => {
+                    self.engine_download_rx = None;
+                    ole_log(&format!("engine install: launching installer {path:?}"));
+                    match crate::explorer::launch_installer(&path) {
+                        Ok(()) => {
+                            ole_log("engine install: launch ok");
+                            self.status = "Running the 7-Zip installer - follow its wizard (Windows may ask for permission). BetterWinRAR will detect 7-Zip automatically when it finishes.".into();
+                            self.engine_installer_launched_at = Some(Instant::now());
+                            self.show_engine_prompt = false;
+                        }
+                        Err(e) => {
+                            ole_log(&format!("engine install: launch FAILED: {e}"));
+                            self.engine_prompt_error = Some(format!(
+                                "The downloaded installer ({}) could not be started: {e}",
+                                path.display()
+                            ));
+                            self.status = "Could not start the 7-Zip installer.".into();
+                        }
+                    }
+                }
+                Ok(Err(e)) => {
+                    self.engine_download_rx = None;
+                    ole_log(&format!("engine install: download error: {e}"));
+                    self.engine_prompt_error = Some(e);
+                    self.status = "7-Zip installer download failed.".into();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.engine_download_rx = None;
+                }
+            }
+        }
+        if self.engine.is_none() {
+            if let Some(t) = self.engine_installer_launched_at {
+                if t.elapsed() >= Duration::from_millis(1000) {
+                    self.engine_installer_launched_at = Some(Instant::now());
+                    if let Some(engine) = find_external_engine() {
+                        self.engine = Some(engine);
+                        self.engine_installer_launched_at = None;
+                        self.show_engine_prompt = false;
+                        self.status = "7-Zip engine installed and detected - RAR and other formats are now fully supported.".into();
+                    }
+                }
+            }
+        }
+        if self.engine_download_rx.is_some() || self.engine_installer_launched_at.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    fn show_engine_prompt_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_engine_prompt {
+            return;
+        }
+        let mut open = self.show_engine_prompt;
+        let mut install_clicked = false;
+        let mut page_clicked = false;
+        let mut later_clicked = false;
+        let mut dont_ask_clicked = false;
+        let downloading = self.engine_download_rx.is_some();
+        egui::Window::new("Install 7-Zip engine?")
+            .open(&mut open)
+            .resizable(false)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                ui.label("BetterWinRAR handles ZIP, 7z and TAR entirely on its own - no installs needed for those.");
+                ui.label("For RAR, ISO, CAB/WIM, multi-volume and SFX archives it uses the free 7-Zip engine, which isn't installed on this PC yet.");
+                if let Some(e) = &self.engine_prompt_error {
+                    ui.colored_label(egui::Color32::from_rgb(255, 120, 110), e);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if downloading {
+                        ui.spinner();
+                        ui.label("Downloading the 7-Zip installer...");
+                    } else if ui.button("Download and install 7-Zip").clicked() {
+                        install_clicked = true;
+                    }
+                    if ui.button("Open 7-Zip download page").clicked() {
+                        page_clicked = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Not now").clicked() {
+                        later_clicked = true;
+                    }
+                    if ui.button("Don't ask again").clicked() {
+                        dont_ask_clicked = true;
+                    }
+                });
+                ui.label(RichText::new("This downloads the official installer from 7-zip.org. Prefer portable? Put a 7z.exe next to BetterWinRAR.exe instead, then Re-detect in the Options menu.").small().color(ui.visuals().weak_text_color()));
+            });
+        self.show_engine_prompt = open && !later_clicked && !dont_ask_clicked;
+        if install_clicked {
+            self.start_7zip_install();
+        }
+        if page_clicked {
+            let _ = opener::open(crate::explorer::SEVENZIP_DOWNLOAD_PAGE);
+        }
+        if dont_ask_clicked {
+            self.settings.engine_prompt_dismissed = true;
+            self.save_settings();
+        }
+    }
+
     fn show_password_dialog(&mut self, ctx: &egui::Context) {
         if !self.show_password_prompt {
             return;
@@ -7940,6 +8086,7 @@ impl BetterWinRarApp {
         let mut changed = false;
         let mut install_explorer: Option<String> = None;
         let mut remove_explorer = false;
+        let mut open_engine_prompt = false;
         let mut set_default_clicked = false;
         egui::Window::new("Settings")
             .open(&mut open)
@@ -8005,6 +8152,9 @@ impl BetterWinRarApp {
                     }
                     None => {
                         ui.label("7-Zip engine not found — RAR/ISO/multi-volume extraction needs it (install 7-Zip, or drop 7z.exe next to BetterWinRAR.exe).");
+                        if ui.button("Install 7-Zip engine...").clicked() {
+                            open_engine_prompt = true;
+                        }
                     }
                 }
                 // Installed-state line (registry refreshed at most once
@@ -8059,6 +8209,10 @@ impl BetterWinRarApp {
         }
         if remove_explorer {
             self.remove_explorer_menu();
+        }
+        if open_engine_prompt {
+            self.engine_prompt_error = None;
+            self.show_engine_prompt = true;
         }
         if set_default_clicked {
             self.set_windows_default();
