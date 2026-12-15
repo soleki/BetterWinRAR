@@ -349,6 +349,7 @@ pub struct BetterWinRarApp {
     create_comment: String,
     create_split_idx: usize,
     show_extract_to: bool,
+    pending_extract_dialog: bool,
     extract_dest: String,
     extract_smart: bool,
     extract_open_after: bool,
@@ -402,7 +403,11 @@ const ARCHIVE_FILTER_EXTS: &[&str] = &[
 ];
 
 impl BetterWinRarApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        initial: Option<PathBuf>,
+        extract_dialog: bool,
+    ) -> Self {
         let settings = load_settings();
         if !settings.temp_dir.trim().is_empty() {
             set_temp_root(PathBuf::from(settings.temp_dir.trim()));
@@ -541,6 +546,7 @@ impl BetterWinRarApp {
             create_comment: String::new(),
             create_split_idx: 0,
             show_extract_to: false,
+            pending_extract_dialog: false,
             extract_dest: String::new(),
             extract_smart: settings.smart_extract,
             extract_open_after: settings.open_after_extract,
@@ -571,7 +577,10 @@ impl BetterWinRarApp {
             theme_dirty: false,
         };
         match initial {
-            Some(p) if p.is_file() && is_archive_path(&p) => app.open_archive_job(p, None),
+            Some(p) if p.is_file() && is_archive_path(&p) => {
+                app.pending_extract_dialog = extract_dialog;
+                app.open_archive_job(p, None);
+            }
             Some(p) if p.exists() => app.open_create_dialog(vec![p], false),
             _ => {}
         }
@@ -1135,6 +1144,10 @@ impl BetterWinRarApp {
             path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
             count
         );
+        if self.pending_extract_dialog {
+            self.pending_extract_dialog = false;
+            self.prepare_extract_to_dialog();
+        }
     }
 
     fn check_for_updates(&mut self, manual: bool) {

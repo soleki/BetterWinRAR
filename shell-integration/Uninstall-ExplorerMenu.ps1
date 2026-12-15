@@ -18,7 +18,7 @@ foreach ($ext in $extensions) {
     $cur = (Get-ItemProperty -Path $extKey -ErrorAction SilentlyContinue).'(default)'
     if ($cur -eq $progId) { Remove-Item -Path $extKey -Recurse -Force -Confirm:$false -ErrorAction SilentlyContinue }
     Remove-Item -Path $progKey -Recurse -Force -Confirm:$false -ErrorAction SilentlyContinue
-    foreach ($verb in @('BetterWinRAR.ExtractHere','BetterWinRAR.Open','BetterWinRAR.ExtractTo')) {
+    foreach ($verb in @('BetterWinRAR.ExtractHere','BetterWinRAR.Open','BetterWinRAR.ExtractTo','BetterWinRAR.ExtractFiles')) {
         Remove-Item -Path "$extKey\shell\$verb" -Recurse -Force -Confirm:$false -ErrorAction SilentlyContinue
     }
 }
@@ -33,6 +33,10 @@ $cu.DeleteSubKeyTree('Software\Classes\*\shell\BetterWinRAR.Compress', $false)
 $cu.DeleteSubKeyTree('Software\Classes\*\shell\BetterWinRAR.CompressZip', $false)
 $cu.DeleteSubKeyTree('Software\Classes\Directory\shell\BetterWinRAR.Compress', $false)
 $cu.DeleteSubKeyTree('Software\Classes\Directory\shell\BetterWinRAR.CompressZip', $false)
+$cu.DeleteSubKeyTree('Software\Classes\*\shell\BetterWinRAR.CompressEmail', $false)
+$cu.DeleteSubKeyTree('Software\Classes\*\shell\BetterWinRAR.CompressZipEmail', $false)
+$cu.DeleteSubKeyTree('Software\Classes\Directory\shell\BetterWinRAR.CompressEmail', $false)
+$cu.DeleteSubKeyTree('Software\Classes\Directory\shell\BetterWinRAR.CompressZipEmail', $false)
 $cu.Close()
 
 Write-Host 'BetterWinRAR Explorer integration removed.'

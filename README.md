@@ -55,11 +55,15 @@ betterwinrar --install-explorer-menu     # or --remove-explorer-menu
 # or double-click shell-integration\Install-ExplorerMenu.bat
 ```
 
-Adds *Open with / Extract here / Extract to a folder (BetterWinRAR)*
-on archives and *Add to archive... / Compress to ZIP (BetterWinRAR)*
-on any file/folder. On Windows 11 the classic verbs live under
-**Show more options** (the modern menu needs an MSIX-packaged COM
-extension — see Roadmap).
+Adds *Open with / Extract here / Extract to a folder / Extract
+files... (BetterWinRAR)* on archives and *Add to archive... / Compress
+to ZIP / Compress and email... / Compress to ZIP and email
+(BetterWinRAR)* on any file/folder (the email verbs compress first,
+then open your mail composer with the archive attached). Labels are
+fixed text — WinRAR's per-selection names (`Add to "x.rar"`) need a
+shell-extension DLL (see Roadmap). On Windows 11 the classic verbs
+live under **Show more options** (the modern menu needs an
+MSIX-packaged COM extension).
 
 ## Tauri + Rust, or egui? — the verdict
 

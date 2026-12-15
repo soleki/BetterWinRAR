@@ -22,7 +22,7 @@ fn main() {
         false
     };
     if args.is_empty() {
-        launch_gui(None);
+        launch_gui(None, false);
         return;
     }
     match args[0].as_str() {
@@ -40,6 +40,24 @@ fn main() {
         "--compress-zip-here" => {
             let parsed = parse_args(&args[1..]);
             std::process::exit(cmd_compress_zip_here(&parsed, console_attached));
+        }
+        "--compress-email-here" => {
+            let parsed = parse_args(&args[1..]);
+            std::process::exit(cmd_compress_email(&parsed, console_attached, false));
+        }
+        "--compress-zip-email-here" => {
+            let parsed = parse_args(&args[1..]);
+            std::process::exit(cmd_compress_email(&parsed, console_attached, true));
+        }
+        "--extract-dialog" => {
+            let parsed = parse_args(&args[1..]);
+            let path_str = need_pos(&parsed, 0, "Usage: betterwinrar --extract-dialog <archive>");
+            let p = PathBuf::from(path_str);
+            if !p.is_file() {
+                verb_error(console_attached, &format!("Not found: {}", p.display()));
+                std::process::exit(2);
+            }
+            launch_gui(Some(p), true);
         }
         "--install-explorer-menu" => {
             let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("betterwinrar.exe"));
@@ -84,7 +102,7 @@ fn main() {
                 // Files AND folders: archives open in the GUI, anything
                 // else (incl. folders from the "Add to archive..." verb)
                 // opens the create dialog.
-                launch_gui(Some(p));
+                launch_gui(Some(p), false);
             } else {
                 eprintln!("Unknown command: {other}\n");
                 print_help();
@@ -99,7 +117,9 @@ fn first_arg_is_cli(args: &[String]) -> bool {
         args.first().map(|s| s.as_str()),
         Some(
             "--help" | "-h" | "help" | "--extract-here" | "--extract-to-folder"
-                | "--compress-zip-here" | "--install-explorer-menu" | "--remove-explorer-menu"
+                | "--compress-zip-here" | "--compress-email-here" | "--compress-zip-email-here"
+                | "--extract-dialog"
+                | "--install-explorer-menu" | "--remove-explorer-menu"
                 | "list" | "ls" | "test" | "t"
                 | "extract" | "x" | "create" | "add" | "a" | "hash" | "split" | "join"
                 | "bench"
@@ -172,6 +192,8 @@ USAGE\n\
   betterwinrar bench\n\
   betterwinrar --extract-here <archive>   (used by the Explorer right-click menu)\n\
   betterwinrar --compress-zip-here <file-or-folder>\n\
+  betterwinrar --compress-email-here <file-or-folder>   (compress + attach to new mail)\n\
+  betterwinrar --extract-dialog <archive>   (open archive with Extract dialog)\n\
   betterwinrar --install-explorer-menu / --remove-explorer-menu\n\
 \n\
 Formats built in: ZIP, 7z, TAR, TAR.GZ, TAR.BZ2, TAR.XZ, TAR.ZST, GZ, BZ2, XZ, ZST.\n\
@@ -252,7 +274,7 @@ fn embedded_window_icon() -> Option<egui::IconData> {
     })
 }
 
-fn launch_gui(initial: Option<PathBuf>) {
+fn launch_gui(initial: Option<PathBuf>, extract_dialog: bool) {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1180.0, 760.0])
         .with_min_inner_size([900.0, 560.0])
@@ -280,7 +302,7 @@ fn launch_gui(initial: Option<PathBuf>) {
     let result = eframe::run_native(
         "BetterWinRAR",
         options,
-        Box::new(move |cc| Ok(Box::new(BetterWinRarApp::new(cc, initial)))),
+        Box::new(move |cc| Ok(Box::new(BetterWinRarApp::new(cc, initial, extract_dialog)))),
     );
     if let Err(e) = result {
         eprintln!("Failed to start BetterWinRAR: {e}");
@@ -453,6 +475,123 @@ fn cmd_extract_to_folder(parsed: &CliParsed) -> i32 {
     run_extract(archive, &dest, parsed.password.clone(), true, OverwritePolicy::Overwrite)
 }
 
+/// `<name>.zip` next to the selection, or `<name> (1).zip`, `(2)`, ...
+/// when earlier names are taken. None when no free name was found.
+fn unique_zip_dest(path: &Path) -> Option<PathBuf> {
+    let dest = path.with_extension("zip");
+    if !dest.exists() {
+        return Some(dest);
+    }
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "archive".to_string());
+    let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    for i in 1..1000 {
+        let cand = parent.join(format!("{stem} ({i}).zip"));
+        if !cand.exists() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// WinRAR's "Compress and email..." / "Compress to ... and email":
+/// create a ZIP (in temp, or beside the selection when `beside`) and
+/// open the mail composer with it attached.
+fn cmd_compress_email(parsed: &CliParsed, console_attached: bool, beside: bool) -> i32 {
+    let path_str = need_pos(
+        parsed,
+        0,
+        "Usage: betterwinrar --compress-email-here <file-or-folder>",
+    );
+    let path = Path::new(path_str);
+    if !path.exists() {
+        verb_error(console_attached, &format!("Not found: {}", path.display()));
+        return 2;
+    }
+    let dest = if beside {
+        match unique_zip_dest(path) {
+            Some(d) => d,
+            None => {
+                verb_error(
+                    console_attached,
+                    "Could not find a free ZIP file name next to the selection.",
+                );
+                return 1;
+            }
+        }
+    } else {
+        let dir = temp_root().join("betterwinrar-email");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            verb_error(
+                console_attached,
+                &format!("Cannot create {}: {e}", dir.display()),
+            );
+            return 1;
+        }
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "archive".to_string());
+        dir.join(format!("{stem}.zip"))
+    };
+    let opts = CreateOptions {
+        format: CreateFormat::Zip,
+        level: 5,
+        password: parsed.password.clone(),
+        comment: String::new(),
+    };
+    let cancel = AtomicBool::new(false);
+    let mut prog = cli_progress();
+    match create_archive(&[path.to_path_buf()], &dest, &opts, &cancel, &mut prog) {
+        Ok(rep) => {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "");
+            let _ = writeln!(
+                std::io::stdout(),
+                "Created {} ({}, {} in)",
+                dest.display(),
+                format_bytes(rep.bytes_out),
+                format_bytes(rep.bytes_in)
+            );
+        }
+        Err(e) => {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "");
+            verb_error(console_attached, &format!("Error creating {}: {e}", dest.display()));
+            if !beside {
+                let _ = std::fs::remove_file(&dest);
+            }
+            return 1;
+        }
+    }
+    let subject = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "archive.zip".to_string());
+    match explorer::send_email_with_attachment(&dest, &subject) {
+        Ok(()) => {
+            use std::io::Write;
+            let _ = writeln!(std::io::stdout(), "Opened email with {} attached.", dest.display());
+            if !beside {
+                let _ = std::fs::remove_file(&dest);
+            }
+            0
+        }
+        Err(e) => {
+            verb_error(
+                console_attached,
+                &format!("Created {} but email failed: {e}", dest.display()),
+            );
+            if !beside {
+                let _ = std::fs::remove_file(&dest);
+            }
+            1
+        }
+    }
+}
+
 fn cmd_compress_zip_here(parsed: &CliParsed, console_attached: bool) -> i32 {
     let path_str = need_pos(parsed, 0, "Usage: betterwinrar --compress-zip-here <file-or-folder>");
     let path = Path::new(path_str);
@@ -464,32 +603,16 @@ fn cmd_compress_zip_here(parsed: &CliParsed, console_attached: bool) -> i32 {
     // telegram -> telegram.zip next to the selection. If that name is
     // taken, fall back to "telegram (1).zip" etc. instead of silently
     // doing nothing.
-    let mut dest = path.with_extension("zip");
-    if dest.exists() {
-        let stem = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "archive".to_string());
-        let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        let mut chosen: Option<PathBuf> = None;
-        for i in 1..1000 {
-            let cand = parent.join(format!("{stem} ({i}).zip"));
-            if !cand.exists() {
-                chosen = Some(cand);
-                break;
-            }
+    let dest = match unique_zip_dest(path) {
+        Some(d) => d,
+        None => {
+            verb_error(
+                console_attached,
+                "Could not find a free ZIP file name next to the selection.",
+            );
+            return 1;
         }
-        match chosen {
-            Some(c) => dest = c,
-            None => {
-                verb_error(
-                    console_attached,
-                    &format!("Could not find a free name for {}.zip in {}", stem, parent.display()),
-                );
-                return 1;
-            }
-        }
-    }
+    };
     let opts = CreateOptions {
         format: CreateFormat::Zip,
         level: 5,

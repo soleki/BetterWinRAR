@@ -37,7 +37,10 @@ pub fn build_install_reg(exe: &str) -> String {
     let cmd_open = format!("\\\"{exe_e}\\\" \\\"%1\\\"\"");
     let cmd_extract_here = format!("\\\"{exe_e}\\\" --extract-here \\\"%1\\\"\"");
     let cmd_extract_to = format!("\\\"{exe_e}\\\" --extract-to-folder \\\"%1\\\"\"");
+    let cmd_extract_dialog = format!("\\\"{exe_e}\\\" --extract-dialog \\\"%1\\\"\"");
     let cmd_compress_zip = format!("\\\"{exe_e}\\\" --compress-zip-here \\\"%1\\\"\"");
+    let cmd_compress_email = format!("\\\"{exe_e}\\\" --compress-email-here \\\"%1\\\"\"");
+    let cmd_compress_zip_email = format!("\\\"{exe_e}\\\" --compress-zip-email-here \\\"%1\\\"\"");
     // Icon shown next to each verb in Explorer's (classic) right-click menu.
     let icon_val = q(&format!("{exe},0"));
 
@@ -59,6 +62,7 @@ pub fn build_install_reg(exe: &str) -> String {
             ("BetterWinRAR.ExtractHere", "Extract here (BetterWinRAR)", &cmd_extract_here),
             ("BetterWinRAR.Open", "Open with BetterWinRAR", &cmd_open),
             ("BetterWinRAR.ExtractTo", "Extract to a folder (BetterWinRAR)", &cmd_extract_to),
+            ("BetterWinRAR.ExtractFiles", "Extract files... (BetterWinRAR)", &cmd_extract_dialog),
         ] {
             s.push_str(&format!(
                 "\r\n[HKEY_CURRENT_USER\\Software\\Classes\\{prog}\\shell\\{verb_key}]\r\n\"MUIVerb\"={}\r\n\"Icon\"={}\r\n",
@@ -79,6 +83,7 @@ pub fn build_install_reg(exe: &str) -> String {
             ("BetterWinRAR.ExtractHere", "Extract here (BetterWinRAR)", &cmd_extract_here),
             ("BetterWinRAR.Open", "Open with BetterWinRAR", &cmd_open),
             ("BetterWinRAR.ExtractTo", "Extract to a folder (BetterWinRAR)", &cmd_extract_to),
+            ("BetterWinRAR.ExtractFiles", "Extract files... (BetterWinRAR)", &cmd_extract_dialog),
         ] {
             s.push_str(&format!(
                 "\r\n[HKEY_CURRENT_USER\\Software\\Classes\\.{ext}\\shell\\{verb_key}]\r\n\"MUIVerb\"={}\r\n\"Icon\"={}\r\n",
@@ -132,6 +137,22 @@ pub fn build_install_reg(exe: &str) -> String {
         s.push_str(&format!(
             "\r\n[HKEY_CURRENT_USER\\Software\\Classes\\{base}\\shell\\BetterWinRAR.CompressZip\\command]\r\n@=\"{cmd_compress_zip}\r\n"
         ));
+        s.push_str(&format!(
+            "\r\n[HKEY_CURRENT_USER\\Software\\Classes\\{base}\\shell\\BetterWinRAR.CompressEmail]\r\n\"MUIVerb\"={}\r\n\"Icon\"={}\r\n",
+            q("Compress and email... (BetterWinRAR)"),
+            icon_val
+        ));
+        s.push_str(&format!(
+            "\r\n[HKEY_CURRENT_USER\\Software\\Classes\\{base}\\shell\\BetterWinRAR.CompressEmail\\command]\r\n@=\"{cmd_compress_email}\r\n"
+        ));
+        s.push_str(&format!(
+            "\r\n[HKEY_CURRENT_USER\\Software\\Classes\\{base}\\shell\\BetterWinRAR.CompressZipEmail]\r\n\"MUIVerb\"={}\r\n\"Icon\"={}\r\n",
+            q("Compress to ZIP and email (BetterWinRAR)"),
+            icon_val
+        ));
+        s.push_str(&format!(
+            "\r\n[HKEY_CURRENT_USER\\Software\\Classes\\{base}\\shell\\BetterWinRAR.CompressZipEmail\\command]\r\n@=\"{cmd_compress_zip_email}\r\n"
+        ));
     }
     s
 }
@@ -151,7 +172,7 @@ pub fn build_remove_reg(clear_exts: &[&str]) -> String {
                 "\r\n[-HKEY_CURRENT_USER\\Software\\Classes\\.{ext}]\r\n"
             ));
         } else {
-            for verb in ["BetterWinRAR.ExtractHere", "BetterWinRAR.Open", "BetterWinRAR.ExtractTo"] {
+            for verb in ["BetterWinRAR.ExtractHere", "BetterWinRAR.Open", "BetterWinRAR.ExtractTo", "BetterWinRAR.ExtractFiles"] {
                 s.push_str(&format!(
                     "\r\n[-HKEY_CURRENT_USER\\Software\\Classes\\.{ext}\\shell\\{verb}]\r\n"
                 ));
@@ -167,6 +188,12 @@ pub fn build_remove_reg(clear_exts: &[&str]) -> String {
         ));
         s.push_str(&format!(
             "\r\n[-HKEY_CURRENT_USER\\Software\\Classes\\{base}\\shell\\BetterWinRAR.CompressZip]\r\n"
+        ));
+        s.push_str(&format!(
+            "\r\n[-HKEY_CURRENT_USER\\Software\\Classes\\{base}\\shell\\BetterWinRAR.CompressEmail]\r\n"
+        ));
+        s.push_str(&format!(
+            "\r\n[-HKEY_CURRENT_USER\\Software\\Classes\\{base}\\shell\\BetterWinRAR.CompressZipEmail]\r\n"
         ));
     }
     s
@@ -410,6 +437,118 @@ pub fn launch_installer(path: &Path) -> Result<(), String> {
     }
 }
 
+#[cfg(windows)]
+#[repr(C)]
+struct MapiFileDescW {
+    ul_reserved: u32,
+    flags: u32,
+    position: u32,
+    path_name: *const u16,
+    file_name: *const u16,
+    file_type: *const std::ffi::c_void,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct MapiMessageW {
+    ul_reserved: u32,
+    subject: *const u16,
+    note_text: *const u16,
+    message_type: *const u16,
+    date_received: *const u16,
+    conversation_id: *const u16,
+    flags: u32,
+    originator: *const std::ffi::c_void,
+    recip_count: u32,
+    recips: *const std::ffi::c_void,
+    file_count: u32,
+    files: *const MapiFileDescW,
+}
+
+#[cfg(windows)]
+type MapiSendMailFn = unsafe extern "system" fn(
+    *mut std::ffi::c_void,
+    *const MapiMessageW,
+    u32,
+    u32,
+) -> u32;
+
+/// Open the user's mail composer with `archive` attached, via Simple
+/// MAPI (the same mechanism WinRAR's "Compress and email" uses).
+/// BETTERWINRAR_EMAIL_DRYRUN=1 skips the compose dialog (tests).
+pub fn send_email_with_attachment(archive: &Path, subject: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if std::env::var_os("BETTERWINRAR_EMAIL_DRYRUN").is_some() {
+            return Ok(());
+        }
+        fn wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+        let subject_w = wide(subject);
+        let path_w = wide(&archive.to_string_lossy());
+        let name_w = wide(
+            &archive
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "archive.zip".to_string()),
+        );
+        let file_desc = MapiFileDescW {
+            ul_reserved: 0,
+            flags: 0,
+            position: u32::MAX,
+            path_name: path_w.as_ptr(),
+            file_name: name_w.as_ptr(),
+            file_type: std::ptr::null(),
+        };
+        let msg = MapiMessageW {
+            ul_reserved: 0,
+            subject: subject_w.as_ptr(),
+            note_text: std::ptr::null(),
+            message_type: std::ptr::null(),
+            date_received: std::ptr::null(),
+            conversation_id: std::ptr::null(),
+            flags: 0,
+            originator: std::ptr::null(),
+            recip_count: 0,
+            recips: std::ptr::null(),
+            file_count: 1,
+            files: &file_desc,
+        };
+        // Resolve MAPISendMailW at runtime: modern Windows SDKs no
+        // longer ship a mapi32 import lib with the symbol.
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        let dll_name: Vec<u16> = "mapi32.dll".encode_utf16().chain(std::iter::once(0)).collect();
+        let hmod = unsafe { LoadLibraryW(dll_name.as_ptr()) };
+        if hmod.is_null() {
+            return Err("MAPI32.dll not found (no mail subsystem)".to_string());
+        }
+        let proc = unsafe { GetProcAddress(hmod, b"MAPISendMailW\0".as_ptr()) };
+        let Some(proc) = proc else {
+            unsafe { FreeLibrary(hmod) };
+            return Err("MAPISendMailW not available in MAPI32.dll".to_string());
+        };
+        let send: MapiSendMailFn = unsafe { std::mem::transmute(proc) };
+        // MAPI_NEW_SESSION (0x2) | MAPI_DIALOG (0x8)
+        let rc = unsafe { send(std::ptr::null_mut(), &msg, 0x0000_0002 | 0x0000_0008, 0) };
+        unsafe { FreeLibrary(hmod) };
+        match rc {
+            // 0 = sent/closed normally; 3 = user cancelled the compose
+            // window (MAPI_E_USER_ABORT) - not an error for our purposes.
+            0 | 3 => Ok(()),
+            _ => Err(format!(
+                "mail compose failed (MAPI error {rc}); is a mail app configured as default?"
+            )),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (archive, subject);
+        Err("Email compose is Windows-only.".to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,6 +565,12 @@ mod tests {
         assert!(reg.contains(r#""Icon"="C:\\Tools\\Better WinRAR\\betterwinrar.exe,0""#));
         assert!(reg.contains(r#""MUIVerb"="Open with BetterWinRAR""#));
         assert!(reg.contains(r#""MUIVerb"="Extract to a folder (BetterWinRAR)""#));
+        assert!(reg.contains(r#""MUIVerb"="Extract files... (BetterWinRAR)""#));
+        assert!(reg.contains(r"--extract-dialog"));
+        assert!(reg.contains(r#""MUIVerb"="Compress and email... (BetterWinRAR)""#));
+        assert!(reg.contains(r"--compress-email-here"));
+        assert!(reg.contains(r#""MUIVerb"="Compress to ZIP and email (BetterWinRAR)""#));
+        assert!(reg.contains(r"--compress-zip-email-here"));
         // Commands with backslashes doubled and quotes escaped
         assert!(reg.contains(r#"@="\"C:\\Tools\\Better WinRAR\\betterwinrar.exe\" \"%1\"""#));
         assert!(reg.contains(r#"@="\"C:\\Tools\\Better WinRAR\\betterwinrar.exe\" --extract-here \"%1\"""#));
@@ -456,6 +601,9 @@ mod tests {
         assert!(reg.contains("\"BetterWinRAR\"=-"));
         assert!(reg.contains("[-HKEY_CURRENT_USER\\Software\\Classes\\*\\shell\\BetterWinRAR.CompressZip]"));
         assert!(reg.contains("[-HKEY_CURRENT_USER\\Software\\Classes\\Directory\\shell\\BetterWinRAR.Compress]"));
+        assert!(reg.contains("[-HKEY_CURRENT_USER\\Software\\Classes\\*\\shell\\BetterWinRAR.CompressEmail]"));
+        assert!(reg.contains("[-HKEY_CURRENT_USER\\Software\\Classes\\Directory\\shell\\BetterWinRAR.CompressZipEmail]"));
+        assert!(reg.contains("[-HKEY_CURRENT_USER\\Software\\Classes\\.rar\\shell\\BetterWinRAR.ExtractFiles]"));
     }
 
     #[test]

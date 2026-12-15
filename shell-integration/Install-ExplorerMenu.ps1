@@ -6,10 +6,12 @@
 .DESCRIPTION
   * .zip .7z .rar .tar .gz ... open with BetterWinRAR.exe
   * Right-click an archive:  "Open with BetterWinRAR", "Extract here (BetterWinRAR)",
-    "Extract to a folder (BetterWinRAR)"
-  * Right-click any file/folder: "Add to archive... (BetterWinRAR)" (GUI dialog) and
+    "Extract to a folder (BetterWinRAR)", "Extract files... (BetterWinRAR)"
+  * Right-click any file/folder: "Add to archive... (BetterWinRAR)" (GUI dialog),
     "Compress to ZIP (BetterWinRAR)" (creates <name>.zip next to the selection,
-    the ZIP equivalent of WinRAR's Add to "<name>.rar")
+    the ZIP equivalent of WinRAR's Add to "<name>.rar"), and the email variants
+    "Compress and email... (BetterWinRAR)" / "Compress to ZIP and email
+    (BetterWinRAR)" (compress, then compose mail with the archive attached)
   * Registers BetterWinRAR in Windows "Default apps" / Open-with pickers.
     NOTE: labels like Add to "telegram.rar" with the selection's name, and the
     "...and email" verbs, come from WinRAR's shell-extension DLL; static
@@ -78,6 +80,9 @@ foreach ($ext in $extensions) {
     Set-RegValue "$progKey\shell\BetterWinRAR.ExtractTo" 'MUIVerb' 'Extract to a folder (BetterWinRAR)'
     Set-RegValue "$progKey\shell\BetterWinRAR.ExtractTo" 'Icon' "$ExePath,0"
     Set-RegValue "$progKey\shell\BetterWinRAR.ExtractTo\command" $null "`"$ExePath`" --extract-to-folder `"%1`""
+    Set-RegValue "$progKey\shell\BetterWinRAR.ExtractFiles" 'MUIVerb' 'Extract files... (BetterWinRAR)'
+    Set-RegValue "$progKey\shell\BetterWinRAR.ExtractFiles" 'Icon' "$ExePath,0"
+    Set-RegValue "$progKey\shell\BetterWinRAR.ExtractFiles\command" $null "`"$ExePath`" --extract-dialog `"%1`""
 
     Set-RegValue "HKCU:\Software\Classes\.$ext" $null $progId
 
@@ -93,6 +98,9 @@ foreach ($ext in $extensions) {
     Set-RegValue "$extKey\shell\BetterWinRAR.ExtractTo" 'MUIVerb' 'Extract to a folder (BetterWinRAR)'
     Set-RegValue "$extKey\shell\BetterWinRAR.ExtractTo" 'Icon' "$ExePath,0"
     Set-RegValue "$extKey\shell\BetterWinRAR.ExtractTo\command" $null "`"$ExePath`" --extract-to-folder `"%1`""
+    Set-RegValue "$extKey\shell\BetterWinRAR.ExtractFiles" 'MUIVerb' 'Extract files... (BetterWinRAR)'
+    Set-RegValue "$extKey\shell\BetterWinRAR.ExtractFiles" 'Icon' "$ExePath,0"
+    Set-RegValue "$extKey\shell\BetterWinRAR.ExtractFiles\command" $null "`"$ExePath`" --extract-dialog `"%1`""
 }
 
 # Register in Windows "Default apps" and Open-with pickers (capabilities).
@@ -121,7 +129,11 @@ $fileVerbs = @(
     @('Software\Classes\*\shell\BetterWinRAR.Compress', 'Add to archive... (BetterWinRAR)', ''),
     @('Software\Classes\*\shell\BetterWinRAR.CompressZip', 'Compress to ZIP (BetterWinRAR)', ' --compress-zip-here'),
     @('Software\Classes\Directory\shell\BetterWinRAR.Compress', 'Add to archive... (BetterWinRAR)', ''),
-    @('Software\Classes\Directory\shell\BetterWinRAR.CompressZip', 'Compress to ZIP (BetterWinRAR)', ' --compress-zip-here')
+    @('Software\Classes\Directory\shell\BetterWinRAR.CompressZip', 'Compress to ZIP (BetterWinRAR)', ' --compress-zip-here'),
+    @('Software\Classes\*\shell\BetterWinRAR.CompressEmail', 'Compress and email... (BetterWinRAR)', ' --compress-email-here'),
+    @('Software\Classes\*\shell\BetterWinRAR.CompressZipEmail', 'Compress to ZIP and email (BetterWinRAR)', ' --compress-zip-email-here'),
+    @('Software\Classes\Directory\shell\BetterWinRAR.CompressEmail', 'Compress and email... (BetterWinRAR)', ' --compress-email-here'),
+    @('Software\Classes\Directory\shell\BetterWinRAR.CompressZipEmail', 'Compress to ZIP and email (BetterWinRAR)', ' --compress-zip-email-here')
 )
 foreach ($verb in $fileVerbs) {
     $sub, $label, $suffix = $verb[0], $verb[1], $verb[2]

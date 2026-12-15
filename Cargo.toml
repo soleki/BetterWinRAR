@@ -1,6 +1,6 @@
 [package]
 name = "betterwinrar"
-version = "1.2.8"
+version = "1.2.9"
 edition = "2021"
 description = "BetterWinRAR - fast, free, no-nag archive manager (extract/create ZIP, 7z, TAR, RAR and more)"
 license = "MIT"
@@ -34,7 +34,7 @@ fs2 = "0.4"
 ureq = "2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_Foundation", "Win32_System_Ole", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_UI_HiDpi"] }
+windows-sys = { version = "0.59", features = ["Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_Foundation", "Win32_System_Ole", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_System_LibraryLoader"] }
 # Native Media Foundation decoding (video frames + AAC/M4A audio) so media
 # previews work on a machine with no ffmpeg/ffprobe installed. FFmpeg, when
 # present, is still preferred for exotic codecs.
