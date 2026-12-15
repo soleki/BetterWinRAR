@@ -230,12 +230,39 @@ fn cursor_launch_position() -> Option<[f32; 2]> {
     None
 }
 
+fn embedded_window_icon() -> Option<egui::IconData> {
+    use std::io::Cursor as IoCursor;
+    let img = image::ImageReader::new(IoCursor::new(
+        include_bytes!("../assets/betterwinrar.ico").as_slice(),
+    ))
+    .with_guessed_format()
+    .ok()?
+    .decode()
+    .ok()?;
+    let img = if img.width().max(img.height()) > 256 {
+        img.thumbnail(256, 256)
+    } else {
+        img
+    };
+    let (width, height) = (img.width(), img.height());
+    Some(egui::IconData {
+        rgba: img.into_rgba8().into_raw(),
+        width,
+        height,
+    })
+}
+
 fn launch_gui(initial: Option<PathBuf>) {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1180.0, 760.0])
         .with_min_inner_size([900.0, 560.0])
         .with_title("BetterWinRAR")
         .with_decorations(false);
+    // Window/taskbar/Alt-Tab icon (the EXE resource icon from build.rs
+    // covers Explorer; this covers the running window itself).
+    if let Some(icon) = embedded_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     // Explorer launches (file associations / right-click verbs): open
     // the window near the cursor, on the cursor's monitor. Otherwise
     // eframe puts it on the primary display and the verb looks like
